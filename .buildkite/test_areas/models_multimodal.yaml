@@ -128,11 +128,24 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal
   - tests/models/registry.py
+  - tests/transformers_utils/processors/test_cosmos3_cvcuda.py
+  - tests/transformers_utils/processors/test_cosmos3_edge_cvcuda.py
+  - tests/transformers_utils/processors/test_cvcuda_resize.py
   device: cpu-medium
   commands:
     - >-
       pytest -v -s
       models/multimodal/processing
+      transformers_utils/processors/test_cosmos3_cvcuda.py
+      transformers_utils/processors/test_cosmos3_edge_cvcuda.py
+      transformers_utils/processors/test_cvcuda_resize.py
+      --deselect transformers_utils/processors/test_cvcuda_resize.py::test_gpu_bounded_chunks_preserve_fp32_oracle_and_lifetime
+      --deselect transformers_utils/processors/test_cvcuda_resize.py::test_gpu_native_batch32_equals_chunked_and_grouped_public_resize
+      --deselect transformers_utils/processors/test_cvcuda_resize.py::test_direct_resize_batch32_pixel_stream_and_chunk_parity
+      --deselect transformers_utils/processors/test_cosmos3_cvcuda.py::test_gpu_patchify_matches_fp32_round_once
+      --deselect transformers_utils/processors/test_cosmos3_cvcuda.py::test_native_apply_preserves_raw_videos_and_stock_prompt_contract
+      --deselect transformers_utils/processors/test_cosmos3_cvcuda.py::test_gpu_public_resize_preserves_pixels_and_stream_lifetime
+      --deselect transformers_utils/processors/test_cosmos3_edge_cvcuda.py::test_gpu_edge_patchify_matches_fp32_round_once
       --ignore models/multimodal/processing/test_tensor_schema.py
       --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
   parallelism: 4
@@ -147,8 +160,43 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal
   - tests/models/registry.py
+  - tests/transformers_utils/processors/test_cosmos3_cvcuda.py
+  - tests/transformers_utils/processors/test_cosmos3_edge_cvcuda.py
+  - tests/transformers_utils/processors/test_qwen3_5_cvcuda.py
+  - tests/transformers_utils/processors/test_cvcuda_resize.py
   commands:
     - pytest -v -s models/multimodal/processing/test_tensor_schema.py
+    - |
+      set -eu
+      ci_env_dir=$$(mktemp -d)
+      trap 'rm -rf "$$ci_env_dir"' EXIT
+      uv venv --system-site-packages "$$ci_env_dir/.venv"
+      ci_python="$$ci_env_dir/.venv/bin/python"
+      cuda_major=$$("$$ci_python" -c 'import torch; print(torch.version.cuda.split(".")[0])')
+      case "$$cuda_major" in
+        12|13) uv pip install --python "$$ci_python" "cvcuda-cu$$cuda_major==0.19.0" ;;
+        *) echo "Unsupported CUDA major: $$cuda_major"; exit 1 ;;
+      esac
+      "$$ci_python" -c 'import cvcuda, torch; from importlib.metadata import version;
+      assert torch.cuda.is_available();
+      assert version("cvcuda-cu" + torch.version.cuda.split(".")[0]) == "0.19.0"';
+      "$$ci_env_dir/.venv/bin/python" -m pytest -v -s \
+      transformers_utils/processors/test_cosmos3_cvcuda.py::test_gpu_patchify_matches_fp32_round_once \
+      transformers_utils/processors/test_cosmos3_cvcuda.py::test_native_apply_preserves_raw_videos_and_stock_prompt_contract \
+      transformers_utils/processors/test_cosmos3_cvcuda.py::test_gpu_public_resize_preserves_pixels_and_stream_lifetime \
+      transformers_utils/processors/test_cosmos3_edge_cvcuda.py::test_gpu_edge_patchify_matches_fp32_round_once \
+      transformers_utils/processors/test_cvcuda_resize.py::test_gpu_bounded_chunks_preserve_fp32_oracle_and_lifetime \
+      transformers_utils/processors/test_cvcuda_resize.py::test_gpu_native_batch32_equals_chunked_and_grouped_public_resize;
+      export VLLM_GPU_SYNC_CHECK=error;
+      "$$ci_env_dir/.venv/bin/python" -m pytest -v -s \
+      transformers_utils/processors/test_cvcuda_resize.py::test_direct_resize_batch32_pixel_stream_and_chunk_parity;
+      "$$ci_env_dir/.venv/bin/python" -m pytest -v -s \
+      transformers_utils/processors/test_qwen3_5_cvcuda.py;
+      "$$ci_env_dir/.venv/bin/python" -m pytest -v -s \
+      models/multimodal/processing/test_qwen3_vl.py \
+      -k 'cvcuda or single_packed_video or video_concat_fallback or empty_video_list';
+      "$$ci_env_dir/.venv/bin/python" -m pytest -v -s \
+      models/multimodal/generation/test_common.py::test_qwen35_cvcuda_matches_default
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Multimodal Processor"
