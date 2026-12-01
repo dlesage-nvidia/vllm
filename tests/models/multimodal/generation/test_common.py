@@ -62,8 +62,9 @@ COMMON_BROADCAST_SETTINGS = {
 )
 @pytest.mark.parametrize("modality", ["image", "video", "mixed"])
 @pytest.mark.parametrize("video_pruning_rate", [None, 0.5])
+@pytest.mark.parametrize("device_resize_in_frontend", [False, True])
 def test_qwen35_cvcuda_matches_default(
-    vllm_runner, image_assets, modality, video_pruning_rate
+    vllm_runner, image_assets, modality, video_pruning_rate, device_resize_in_frontend
 ):
     media_kwargs = {}
     placeholders = []
@@ -92,6 +93,8 @@ def test_qwen35_cvcuda_matches_default(
             video_pruning_rate=video_pruning_rate,
             mm_processor_kwargs={
                 "device_resize": device_resize,
+                "device_resize_in_frontend": device_resize
+                and device_resize_in_frontend,
                 "min_pixels": 4 * 32**2,
                 "max_pixels": 128 * 32**2,
             },

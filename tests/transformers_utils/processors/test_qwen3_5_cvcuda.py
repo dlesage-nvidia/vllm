@@ -44,6 +44,172 @@ def _process(processor, pixels, is_video: bool, **kwargs):
     )
 
 
+def _frontend_processor(family: str, is_video: bool):
+    if family == "qwen":
+        return _processors(is_video)[1]
+    if family == "cosmos":
+        from vllm.transformers_utils.processors.cosmos3_cvcuda import (
+            Cosmos3CVCUDAImageProcessor,
+            Cosmos3CVCUDAVideoProcessor,
+        )
+
+        processor_class = (
+            Cosmos3CVCUDAVideoProcessor if is_video else Cosmos3CVCUDAImageProcessor
+        )
+        temporal_patch_size = 2
+    else:
+        from vllm.transformers_utils.processors.cosmos3_edge_cvcuda import (
+            Cosmos3EdgeCVCUDAImageProcessor,
+            Cosmos3EdgeCVCUDAVideoProcessor,
+        )
+
+        processor_class = (
+            Cosmos3EdgeCVCUDAVideoProcessor
+            if is_video
+            else Cosmos3EdgeCVCUDAImageProcessor
+        )
+        temporal_patch_size = 1
+    return processor_class(
+        patch_size=16, temporal_patch_size=temporal_patch_size, merge_size=2
+    )
+
+
+@pytest.mark.parametrize("family", ["qwen", "cosmos", "edge"])
+@pytest.mark.parametrize("is_video", [False, True], ids=["image", "video"])
+def test_frontend_resize_does_not_silently_fall_back_without_cuda(
+    family, is_video, monkeypatch
+):
+    monkeypatch.setattr(torch.version, "cuda", None)
+    processor = _frontend_processor(family, is_video)
+    with pytest.raises(RuntimeError, match="Frontend device resize requires CUDA"):
+        _process(
+            processor,
+            _inputs(is_video, 64, 96),
+            is_video,
+            device_resize_in_frontend=True,
+        )
+
+
+@pytest.mark.parametrize("family", ["qwen", "cosmos", "edge"])
+@pytest.mark.parametrize("is_video", [False, True], ids=["image", "video"])
+def test_frontend_resize_request_can_disable_device_resize(family, is_video):
+    processor = _frontend_processor(family, is_video)
+    pixels = _inputs(is_video, 64, 96)
+    expected = _process(processor, pixels, is_video, device_resize=False)
+    actual = _process(
+        processor,
+        pixels,
+        is_video,
+        device_resize=False,
+        device_resize_in_frontend=True,
+    )
+    assert actual.keys() == expected.keys()
+    for key in expected:
+        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("scope", [None, "images_kwargs", "videos_kwargs"])
+def test_frontend_resize_request_requires_engine_opt_in(scope):
+    from vllm.transformers_utils.processors.cvcuda_utils import (
+        validate_cvcuda_frontend_resize,
+    )
+
+    kwargs: dict[str, object] = {"device_resize_in_frontend": True}
+    if scope:
+        kwargs = {scope: kwargs}
+    with pytest.raises(ValueError, match="engine mm_processor_kwargs"):
+        validate_cvcuda_frontend_resize(kwargs, {"device_resize": True})
+    validate_cvcuda_frontend_resize(
+        kwargs, {"device_resize": True, "device_resize_in_frontend": True}
+    )
+
+
+def test_frontend_resize_requires_engine_device_resize():
+    from vllm.transformers_utils.processors.cvcuda_utils import (
+        validate_cvcuda_frontend_resize,
+    )
+
+    with pytest.raises(ValueError, match="requires device_resize=True"):
+        validate_cvcuda_frontend_resize({}, {"device_resize_in_frontend": True})
+
+
+@pytest.mark.parametrize("family", ["qwen", "cosmos", "edge"])
+@pytest.mark.parametrize("is_video", [False, True], ids=["image", "video"])
+@pytest.mark.parametrize("batch_size", [1, 3])
+def test_gpu_frontend_resize_publishes_compact_pixels_and_preserves_metadata(
+    family, is_video, batch_size
+):
+    processor = _frontend_processor(family, is_video)
+    pixels = [
+        _inputs(is_video, 64 + 32 * (index % 2), 96, num_frames=3 + index)[0]
+        for index in range(batch_size)
+    ]
+    kwargs = dict(
+        return_tensors="pt", do_rescale=family == "edge", do_normalize=family == "edge"
+    )
+    if is_video:
+        kwargs["do_sample_frames"] = False
+    original = processor(pixels, **kwargs)
+    actual = processor(pixels, device_resize_in_frontend=True, **kwargs)
+    pixel_key = "pixel_values_videos" if is_video else "pixel_values"
+    grid_key = "video_grid_thw" if is_video else "image_grid_thw"
+    raw_key = f"{pixel_key}_raw"
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    if family == "qwen":
+        expected = cvcuda_qwen3_5_patchify(
+            original[raw_key],
+            original[grid_key],
+            device,
+            patch_size=processor.patch_size,
+            temporal_patch_size=processor.temporal_patch_size,
+            merge_size=processor.merge_size,
+            is_video=is_video,
+        )
+    elif family == "cosmos":
+        from vllm.transformers_utils.processors.cosmos3_cvcuda import (
+            cvcuda_cosmos3_patchify,
+        )
+
+        expected = cvcuda_cosmos3_patchify(
+            original[raw_key],
+            original[grid_key],
+            device,
+            image_processor=processor,
+            is_video=is_video,
+        )
+    else:
+        from vllm.transformers_utils.processors.cosmos3_edge_cvcuda import (
+            cvcuda_cosmos3_edge_patchify,
+        )
+
+        expected = cvcuda_cosmos3_edge_patchify(
+            original[raw_key], original[grid_key], device, image_processor=processor
+        )
+    assert raw_key not in actual
+    assert actual[pixel_key].device.type == "cpu"
+    assert actual[pixel_key].is_contiguous()
+    assert actual[pixel_key].is_pinned()
+    assert actual[pixel_key].numel() > 0
+    torch.testing.assert_close(actual[pixel_key], expected.cpu(), rtol=0, atol=0)
+    assert actual.keys() == original.keys() - {raw_key}
+    for key in original.keys() - {pixel_key, raw_key}:
+        torch.testing.assert_close(actual[key], original[key], rtol=0, atol=0)
+
+
+def test_gpu_frontend_copy_completes_before_publishing_cpu_pixels():
+    from vllm.transformers_utils.processors.cvcuda_utils import cvcuda_pixels_to_cpu
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        pixels = torch.empty((128, 1536), dtype=torch.uint8, device="cuda")
+        pixels.fill_(37)
+        host = cvcuda_pixels_to_cpu(pixels)
+    assert host.device.type == "cpu"
+    assert host.is_pinned()
+    assert host.is_contiguous()
+    assert torch.all(host == 37)
+
+
 def _assert_fp32_resize_pixels(actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert actual.dtype == expected.dtype == torch.uint8
     assert actual.shape == expected.shape

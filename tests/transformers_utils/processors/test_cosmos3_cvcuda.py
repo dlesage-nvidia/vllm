@@ -372,8 +372,11 @@ def test_native_default_keeps_stock_pixels_and_prompt_tokens(processors):
         torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
 
 
-def test_native_apply_preserves_raw_videos_and_stock_prompt_contract(processors):
-    """Exercise real public processing, including per-video raw-field transport."""
+@pytest.mark.parametrize("device_resize_in_frontend", [False, True])
+def test_native_apply_preserves_raw_videos_and_stock_prompt_contract(
+    processors, device_resize_in_frontend
+):
+    """Keep the prompt contract with either raw or compact pixel transport."""
     stock, _ = processors
     stock_info = make_processing_info(
         stock,
@@ -383,7 +386,10 @@ def test_native_apply_preserves_raw_videos_and_stock_prompt_contract(processors)
     raw_info = make_processing_info(
         stock,
         mm_device_do_normalize=True,
-        mm_processor_kwargs={"device_resize": True},
+        mm_processor_kwargs={
+            "device_resize": True,
+            "device_resize_in_frontend": device_resize_in_frontend,
+        },
         limit_mm_per_prompt={"image": 1, "video": 2},
     )
     baseline = Cosmos3RawMultiModalProcessor(
@@ -433,12 +439,18 @@ def test_native_apply_preserves_raw_videos_and_stock_prompt_contract(processors)
     assert len(actual["mm_kwargs"]["video"]) == len(videos)
     assert len(actual["mm_hashes"]["video"]) == len(videos)
     raw_image = actual["mm_kwargs"]["image"][0]
-    assert "pixel_values" not in raw_image
-    assert raw_image["pixel_values_raw"].field.keep_on_cpu
-    assert raw_image["pixel_values_raw"].data.data_ptr() == image.data_ptr()
-    torch.testing.assert_close(
-        raw_image["pixel_values_raw"].data[0], image, rtol=0, atol=0
-    )
+    if device_resize_in_frontend:
+        assert "pixel_values_raw" not in raw_image
+        assert raw_image["pixel_values"].data.device.type == "cpu"
+        assert raw_image["pixel_values"].data.dtype == torch.uint8
+        assert raw_image["pixel_values"].data.numel() > 0
+    else:
+        assert "pixel_values" not in raw_image
+        assert raw_image["pixel_values_raw"].field.keep_on_cpu
+        assert raw_image["pixel_values_raw"].data.data_ptr() == image.data_ptr()
+        torch.testing.assert_close(
+            raw_image["pixel_values_raw"].data[0], image, rtol=0, atol=0
+        )
     torch.testing.assert_close(
         raw_image["image_grid_thw"].data,
         expected["mm_kwargs"]["image"][0]["image_grid_thw"].data,
@@ -452,14 +464,21 @@ def test_native_apply_preserves_raw_videos_and_stock_prompt_contract(processors)
         expected["mm_kwargs"]["video"],
         strict=True,
     ):
-        assert "pixel_values_videos" not in raw_video
         assert "pixel_values_videos_raw" not in stock_video
         assert stock_video["pixel_values_videos"].data.numel() > 0
-        transported = raw_video["pixel_values_videos_raw"]
-        assert transported.field.keep_on_cpu
-        assert transported.data.device.type == "cpu"
-        assert transported.data.data_ptr() == source.data_ptr()
-        torch.testing.assert_close(transported.data, source, rtol=0, atol=0)
+        if device_resize_in_frontend:
+            assert "pixel_values_videos_raw" not in raw_video
+            transported = raw_video["pixel_values_videos"].data
+            assert transported.device.type == "cpu"
+            assert transported.dtype == torch.uint8
+            assert transported.numel() > 0
+        else:
+            assert "pixel_values_videos" not in raw_video
+            transported = raw_video["pixel_values_videos_raw"]
+            assert transported.field.keep_on_cpu
+            assert transported.data.device.type == "cpu"
+            assert transported.data.data_ptr() == source.data_ptr()
+            torch.testing.assert_close(transported.data, source, rtol=0, atol=0)
         torch.testing.assert_close(
             raw_video["video_grid_thw"].data,
             stock_video["video_grid_thw"].data,

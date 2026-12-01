@@ -130,6 +130,7 @@ steps:
   - tests/models/registry.py
   - tests/transformers_utils/processors/test_cosmos3_cvcuda.py
   - tests/transformers_utils/processors/test_cosmos3_edge_cvcuda.py
+  - tests/transformers_utils/processors/test_qwen3_5_cvcuda.py
   - tests/transformers_utils/processors/test_cvcuda_resize.py
   device: cpu-medium
   commands:
@@ -148,6 +149,10 @@ steps:
       --deselect transformers_utils/processors/test_cosmos3_edge_cvcuda.py::test_gpu_edge_patchify_matches_fp32_round_once
       --ignore models/multimodal/processing/test_tensor_schema.py
       --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+    - >-
+      pytest -v -s
+      transformers_utils/processors/test_qwen3_5_cvcuda.py
+      -k 'frontend_resize and not gpu'
   parallelism: 4
 
 - label: ":nvidia: (H200 MIG 18GB) Multimodal Processor"

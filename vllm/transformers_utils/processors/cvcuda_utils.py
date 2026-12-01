@@ -20,6 +20,37 @@ _upload_streams: dict[int, torch.cuda.Stream] = {}  # device index -> stream
 _default_resize_streams: dict[int, torch.cuda.Stream] = {}
 
 
+def validate_cvcuda_frontend_resize(merged_kwargs: dict, engine_kwargs: dict) -> None:
+    if engine_kwargs.get("device_resize_in_frontend") and not engine_kwargs.get(
+        "device_resize"
+    ):
+        raise ValueError("device_resize_in_frontend requires device_resize=True")
+    requested = merged_kwargs.get("device_resize_in_frontend", False) or any(
+        merged_kwargs.get(scope, {}).get("device_resize_in_frontend", False)
+        for scope in ("images_kwargs", "videos_kwargs")
+    )
+    if requested and not engine_kwargs.get("device_resize_in_frontend", False):
+        raise ValueError(
+            "device_resize_in_frontend must be enabled in engine mm_processor_kwargs"
+        )
+
+
+def cvcuda_frontend_device() -> torch.device:
+    if torch.version.cuda is None:
+        raise RuntimeError("Frontend device resize requires CUDA-enabled Torch")
+    return torch.device("cuda", torch.accelerator.current_device_index())
+
+
+def cvcuda_pixels_to_cpu(pixels: torch.Tensor) -> torch.Tensor:
+    """Publish compact pinned pixels only after their blocking D2H copy completes."""
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+    host = torch.empty(pixels.shape, dtype=pixels.dtype, device="cpu", pin_memory=True)
+    with gpu_sync_allowed():
+        host.copy_(pixels)
+    return host
+
+
 def _upload_stream(device_index: int) -> torch.cuda.Stream:
     if device_index not in _upload_streams:
         _upload_streams[device_index] = torch.cuda.Stream(device_index)

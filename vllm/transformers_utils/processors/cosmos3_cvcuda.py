@@ -22,6 +22,11 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
     Qwen3VLVideoProcessor,
 )
 
+from vllm.transformers_utils.processors.cvcuda_utils import (
+    cvcuda_frontend_device,
+    cvcuda_pixels_to_cpu,
+)
+
 if TYPE_CHECKING:
     from typing import TypedDict as ProcessingKwargs
     from typing import TypedDict as Qwen2VLImageProcessorKwargs
@@ -38,10 +43,12 @@ else:
 
 class Cosmos3ImageKwargs(Qwen2VLImageProcessorKwargs, total=False):
     device_resize: bool
+    device_resize_in_frontend: bool
 
 
 class Cosmos3VideoKwargs(Qwen3VLVideoProcessorInitKwargs, total=False):
     device_resize: bool
+    device_resize_in_frontend: bool
 
 
 class Cosmos3ProcessorKwargs(ProcessingKwargs, total=False):
@@ -104,20 +111,31 @@ class Cosmos3CVCUDAImageProcessor(Qwen2VLImageProcessor):
         )
 
     def _preprocess(self, images, **kwargs) -> BatchFeature:
+        frontend = kwargs.pop("device_resize_in_frontend", False)
         if not kwargs.pop("device_resize", True):
             return super()._preprocess(images, **kwargs)
         _validate_contract(self, images, kwargs)
         output = super()._preprocess(
             [torch.empty_like(image, device="meta") for image in images], **kwargs
         )
+        raw = [image.permute(1, 2, 0).unsqueeze(0).contiguous() for image in images]
+        if frontend:
+            output["pixel_values"] = cvcuda_pixels_to_cpu(
+                cvcuda_cosmos3_patchify(
+                    raw,
+                    output["image_grid_thw"],
+                    cvcuda_frontend_device(),
+                    image_processor=self,
+                    is_video=False,
+                )
+            )
+            return output
         output["pixel_values"] = torch.empty(
             (0, output["pixel_values"].shape[-1]),
             dtype=output["pixel_values"].dtype,
             device="cpu",
         )
-        output["pixel_values_raw"] = [
-            image.permute(1, 2, 0).unsqueeze(0).contiguous() for image in images
-        ]
+        output["pixel_values_raw"] = raw
         return output
 
 
@@ -141,20 +159,31 @@ class Cosmos3CVCUDAVideoProcessor(Qwen3VLVideoProcessor):
         )
 
     def _preprocess(self, videos, **kwargs) -> BatchFeature:
+        frontend = kwargs.pop("device_resize_in_frontend", False)
         if not kwargs.pop("device_resize", True):
             return super()._preprocess(videos, **kwargs)
         _validate_contract(self, videos, kwargs)
         output = super()._preprocess(
             [torch.empty_like(video, device="meta") for video in videos], **kwargs
         )
+        raw = [video.permute(0, 2, 3, 1).contiguous() for video in videos]
+        if frontend:
+            output["pixel_values_videos"] = cvcuda_pixels_to_cpu(
+                cvcuda_cosmos3_patchify(
+                    raw,
+                    output["video_grid_thw"],
+                    cvcuda_frontend_device(),
+                    image_processor=self,
+                    is_video=True,
+                )
+            )
+            return output
         output["pixel_values_videos"] = torch.empty(
             (0, output["pixel_values_videos"].shape[-1]),
             dtype=output["pixel_values_videos"].dtype,
             device="cpu",
         )
-        output["pixel_values_videos_raw"] = [
-            video.permute(0, 2, 3, 1).contiguous() for video in videos
-        ]
+        output["pixel_values_videos_raw"] = raw
         return output
 
 
