@@ -1302,6 +1302,23 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
         return video_items
 
 
+def _concat_video_pixels(
+    pixels: list[torch.Tensor], *, has_raw_pixels: bool
+) -> torch.Tensor:
+    if (
+        len(pixels) == 1
+        and not has_raw_pixels
+        and isinstance(pixels[0], torch.Tensor)
+        and pixels[0].ndim == 2
+        and pixels[0].numel() > 0
+        and pixels[0].device.type == "cpu"
+        and pixels[0].dtype == torch.uint8
+        and pixels[0].is_contiguous()
+    ):
+        return pixels[0]
+    return torch.cat(pixels)
+
+
 class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo]):
     def _get_per_video_kwargs(
         self, kwargs: Mapping[str, object], num_videos: int | None = None
@@ -1436,6 +1453,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             self._get_per_video_kwargs(hf_kwargs, len(videos))
             video_grid_thw_lst = []
             pixel_values_videos_lst = []
+            pixel_values_videos_raw = []
             timestamps_per_video = []
 
             for item_idx, item in enumerate(videos):
@@ -1500,11 +1518,19 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
 
                 video_grid_thw_lst.append(video_outputs["video_grid_thw"])
                 pixel_values_videos_lst.append(video_outputs["pixel_values_videos"])
+                pixel_values_videos_raw.extend(
+                    video_outputs.get("pixel_values_videos_raw", [])
+                )
             video_outputs = dict(
-                pixel_values_videos=torch.cat(pixel_values_videos_lst),
+                pixel_values_videos=_concat_video_pixels(
+                    pixel_values_videos_lst,
+                    has_raw_pixels=bool(pixel_values_videos_raw),
+                ),
                 video_grid_thw=torch.cat(video_grid_thw_lst),
                 timestamps=timestamps_per_video,
             )
+            if pixel_values_videos_raw:
+                video_outputs["pixel_values_videos_raw"] = pixel_values_videos_raw
         else:
             video_outputs = dict()
 
@@ -1534,6 +1560,9 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             processed_data = BatchFeature()
 
         processed_data.update(video_outputs)
+        for pixel_key in ("pixel_values", "pixel_values_videos"):
+            if f"{pixel_key}_raw" in processed_data:
+                processed_data.pop(pixel_key, None)
         return self._finalize_hf_mm_data(
             hf_data, hf_kwargs, passthrough_data, processed_data
         )
