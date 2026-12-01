@@ -86,6 +86,11 @@ def _install_native(monkeypatch, result):
         future.set_result(result)
     service = Mock()
     service.submit.return_value = future
+
+    async def decode(item):
+        return await asyncio.wrap_future(service.submit(item))
+
+    service.decode = decode
     monkeypatch.setattr(
         image_module, "preflight_image_nvimagecodec", lambda *_a, **_k: admitted
     )

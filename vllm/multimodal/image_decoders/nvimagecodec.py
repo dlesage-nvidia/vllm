@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import contextlib
 import ctypes
 import importlib.util
@@ -1129,6 +1130,7 @@ class SharedNvImageCodecClient:
         self.condition = threading.Condition()
         self.pending: dict[int, Future[NvImageCodecResult]] = {}
         self.admitted: set[int] = set()
+        self.waiting: set[Future[None]] = set()
         self.capacity = self.mapping.memory.size // _SLOT_BYTES
         self.next_id = 0
         self.closed = False
@@ -1165,6 +1167,34 @@ class SharedNvImageCodecClient:
             self.messages.put(("decode", request_id, item.data))
             return future
 
+    async def decode(self, item: NvImageCodecInput) -> NvImageCodecResult:
+        """Wait for a reusable RGB slot without blocking a media worker."""
+        while True:
+            with self.condition:
+                if (
+                    len(self.admitted) < self.capacity
+                    or self.closed
+                    or self.failure is not None
+                ):
+                    future = self.submit(item)
+                    break
+                waiter: Future[None] = Future()
+                self.waiting.add(waiter)
+            try:
+                await asyncio.wrap_future(waiter)
+            finally:
+                with self.condition:
+                    self.waiting.discard(waiter)
+        try:
+            return await asyncio.wrap_future(future)
+        finally:
+            del future
+
+    def _wake_waiters(self) -> None:
+        for waiter in self.waiting:
+            with contextlib.suppress(InvalidStateError):
+                waiter.set_result(None)
+
     def _release(self, request_id):
         self.messages.put(("release", request_id))
 
@@ -1179,6 +1209,7 @@ class SharedNvImageCodecClient:
             if message[0] == "release":
                 with self.condition:
                     self.admitted.discard(message[1])
+                    self._wake_waiters()
                     self.condition.notify_all()
             if self.closed:
                 self.reader.join(_CLOSE_TIMEOUT)
@@ -1227,6 +1258,7 @@ class SharedNvImageCodecClient:
             pending = tuple(self.pending.values())
             self.pending.clear()
             self.admitted.clear()
+            self._wake_waiters()
         for future in pending:
             with contextlib.suppress(InvalidStateError):
                 future.set_exception(

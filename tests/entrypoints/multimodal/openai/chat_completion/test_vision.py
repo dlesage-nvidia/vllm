@@ -4,6 +4,7 @@
 import json
 import os
 import signal
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import openai
@@ -33,6 +34,7 @@ MAXIMUM_IMAGES = 2
     [
         pytest.param(1, 20, None, id="single-api"),
         pytest.param(4, 2, None, id="four-api"),
+        pytest.param(1, 1, None, id="bounded-decoder-backpressure"),
         pytest.param(4, 2, signal.SIGTERM, id="group-sigterm"),
         pytest.param(1, 20, signal.SIGINT, id="group-sigint"),
     ],
@@ -76,7 +78,13 @@ def test_nvimagecodec_startup_batch_cap_rejects_request_override(
         "--trust-request-mm-kwargs",
         "--enforce-eager",
     ]
-    image_url = encode_image_url(Image.new("RGB", (193, 97), "red"), format="JPEG")
+    image_size = (3840, 2160) if batch_cap == 1 else (193, 97)
+    if batch_cap == 1:
+        args += [
+            "--mm-processor-kwargs",
+            '{"size": {"shortest_edge": 1024, "longest_edge": 589824}}',
+        ]
+    image_url = encode_image_url(Image.new("RGB", image_size, "red"), format="JPEG")
     with RemoteOpenAIServer(model, args) as server, server.get_client() as client:
         request = {
             "model": model,
@@ -95,6 +103,20 @@ def test_nvimagecodec_startup_batch_cap_rejects_request_override(
         baseline = client.chat.completions.create(**request)
         assert baseline.usage.prompt_tokens > 0
         assert baseline.usage.completion_tokens > 0
+        if batch_cap == 1:
+            no_retries = client.with_options(max_retries=0)
+            with ThreadPoolExecutor(max_workers=32) as executor:
+                responses = list(
+                    executor.map(
+                        lambda index: no_retries.chat.completions.create(**request),
+                        range(64),
+                    )
+                )
+            assert all(
+                response.usage.prompt_tokens == baseline.usage.prompt_tokens
+                and response.usage.completion_tokens > 0
+                for response in responses
+            )
         incompatible_caps = (19,) if batch_cap == 20 else (batch_cap + 1, None)
         for cap in incompatible_caps:
             with pytest.raises(openai.BadRequestError, match="batch cap is fixed"):

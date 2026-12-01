@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import multiprocessing as mp
 import os
 import socket
@@ -521,6 +522,126 @@ def test_startup_batch_cap_bounds_queue_and_retained_outputs(cpu_owner) -> None:
         assert decoder.widths == [1, 1]
     finally:
         decoder.gate[1].set()
+        release()
+
+
+async def _wait_for_image_admission(pending, service) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _TIMEOUT
+    while not pending.done() and not getattr(service, "waiting", None):
+        assert loop.time() < deadline, "Request never reached decoder admission"
+        await asyncio.sleep(0)
+    if pending.done():
+        await pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cpu_owner", [(4, 1, False), (4, 1, True)], indirect=True)
+async def test_async_image_load_waits_for_retained_output_slot(cpu_owner) -> None:
+    """Transient RGB-slot pressure must not reject a valid image request."""
+    release = initialize_nvimagecodec_decode_service(
+        4, batch_cap=1, interleaved_output=cpu_owner[0].interleaved_output
+    )
+    service = _get_nvimagecodec_decode_service()
+    first = service.submit(_transport_input())
+    pending = asyncio.create_task(
+        ImageMediaIO(backend="nvimagecodec").load_bytes_async(_transport_input().data)
+    )
+    try:
+        await _wait_for_image_admission(pending, service)
+        loop = asyncio.get_running_loop()
+        await asyncio.wait_for(loop.run_in_executor(None, lambda: 17), _TIMEOUT)
+        _FakeDecoder.gate[1].set()
+        image = await asyncio.wrap_future(first)
+        alias = image.view_as(image)
+        del first, image
+        assert not pending.done(), "A live storage alias must retain its output slot"
+        del alias
+        result = await asyncio.wait_for(pending, _TIMEOUT)
+        assert result.media.shape == (3, 3, 6)
+        assert (result.media == 6).all()
+        del result
+        pending = None
+    finally:
+        _FakeDecoder.gate[1].set()
+        if pending is not None:
+            pending.cancel()
+        release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cpu_owner", [(4, 1, False), (4, 1, True)], indirect=True)
+@pytest.mark.parametrize("disposition", ["cancel", "close"])
+async def test_async_admission_waiter_cancellation_and_close(cpu_owner, disposition):
+    """Waiting requests must not leak credits or hang after decoder shutdown."""
+    release = initialize_nvimagecodec_decode_service(
+        4, batch_cap=1, interleaved_output=cpu_owner[0].interleaved_output
+    )
+    service = _get_nvimagecodec_decode_service()
+    first = service.submit(_transport_input())
+    _FakeDecoder.gate[1].set()
+    await asyncio.wrap_future(first)
+    pending = asyncio.create_task(
+        ImageMediaIO(backend="nvimagecodec").load_bytes_async(_transport_input().data)
+    )
+    try:
+        await _wait_for_image_admission(pending, service)
+        if disposition == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            assert not service.waiting
+            assert len(service.admitted) == 1
+            del first
+            result = await asyncio.wait_for(
+                ImageMediaIO(backend="nvimagecodec").load_bytes_async(
+                    _transport_input().data
+                ),
+                _TIMEOUT,
+            )
+            assert (result.media == 6).all()
+            del result
+        else:
+            release()
+            with pytest.raises(RuntimeError, match="decoder is closed"):
+                await asyncio.wait_for(pending, _TIMEOUT)
+            assert not service.waiting
+            del first
+    finally:
+        pending.cancel()
+        release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cpu_owner", [(4, 1, False), (4, 1, True)], indirect=True)
+async def test_canceled_decode_traceback_does_not_retain_completed_rgb(cpu_owner):
+    """A canceled caller never receives RGB and must not pin it through a traceback."""
+    release = initialize_nvimagecodec_decode_service(
+        4, batch_cap=1, interleaved_output=cpu_owner[0].interleaved_output
+    )
+    service = _get_nvimagecodec_decode_service()
+    pending = asyncio.create_task(service.decode(_transport_input()))
+    try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _TIMEOUT
+        while not service.pending:
+            assert loop.time() < deadline
+            await asyncio.sleep(0)
+        completed = next(iter(service.pending.values()))
+        _FakeDecoder.gate[1].set()
+        completed.result(_TIMEOUT)
+        pending.cancel()
+        del completed
+        with pytest.raises(asyncio.CancelledError) as retained:
+            await pending
+        with service.condition:
+            assert service.condition.wait_for(lambda: not service.admitted, _TIMEOUT), (
+                "Canceled decode traceback retained an undelivered RGB tensor"
+            )
+        assert retained.value.__traceback__ is not None
+    finally:
+        _FakeDecoder.gate[1].set()
+        pending.cancel()
         release()
 
 

@@ -417,9 +417,7 @@ class ImageMediaIO(MediaIO[LoadedImage]):
         if isinstance(prepared, MediaWithBytes):
             return prepared
 
-        result = await asyncio.wrap_future(
-            _get_nvimagecodec_decode_service().submit(prepared)
-        )
+        result = await _get_nvimagecodec_decode_service().decode(prepared)
         return MediaWithBytes(
             result, prepared.data, {"backend": NVIMAGECODEC_IMAGE_BACKEND}
         )

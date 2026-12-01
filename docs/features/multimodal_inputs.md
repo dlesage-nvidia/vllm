@@ -867,10 +867,14 @@ is not included in the KV-cache deduction. GPU video decoding, when enabled,
 still owns its separate per-API resources and contexts.
 
 Slots are reusable only after the last tensor-storage view releases them.
-Each API admits at most its region's slot count of pending or retained images;
-excess submissions return a retryable HTTP 503 instead of growing an encoded
-request queue. Cancellation holds its admission credit until decode completion
-and slot release. Recoverable JPEG errors release their credit only after the
+Each API admits at most its region's slot count of pending or retained images.
+Asynchronous image loads wait for a reusable slot instead of rejecting temporary
+slot pressure with HTTP 503. Waiting does not occupy a media-loading worker,
+allocate additional decoded RGB storage, or send extra JPEGs to the owner.
+Canceled waiters do not consume admission credits, and owner failure wakes them.
+Cancellation after submission holds its admission credit until decode completion
+and slot release. Retaining a cancellation exception does not keep undelivered
+RGB storage alive. Recoverable JPEG errors release their credit only after the
 API acknowledges the error. Disconnected clients never have
 their old region reused by replacement clients. CPU views remain readable
 after their client closes. The owner drains copies, drops GPU image/DLPack
