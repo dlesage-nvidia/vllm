@@ -25,6 +25,11 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
     Qwen3VLVideoProcessor,
 )
 
+from vllm.transformers_utils.processors.cvcuda_utils import (
+    cvcuda_frontend_device,
+    cvcuda_pixels_to_cpu,
+)
+
 if TYPE_CHECKING:
     from typing import TypedDict as Qwen2VLImageProcessorKwargs
     from typing import TypedDict as Qwen3VLProcessorKwargs
@@ -85,10 +90,12 @@ def reserve_qwen3_5_cvcuda_workspace(device: torch.device) -> torch.Tensor:
 
 class Qwen3_5CVCUDAImageKwargs(Qwen2VLImageProcessorKwargs, total=False):
     device_resize: bool
+    device_resize_in_frontend: bool
 
 
 class Qwen3_5CVCUDAVideoKwargs(Qwen3VLVideoProcessorInitKwargs, total=False):
     device_resize: bool
+    device_resize_in_frontend: bool
 
 
 class Qwen3_5CVCUDAProcessorKwargs(Qwen3VLProcessorKwargs, total=False):
@@ -145,18 +152,33 @@ class Qwen3_5CVCUDAImageProcessor(Qwen2VLImageProcessor):
 
     def _preprocess(self, images: list[torch.Tensor], **kwargs) -> BatchFeature:
         """Run HF's grid and patch-shape logic without allocating resized pixels."""
+        frontend = kwargs.pop("device_resize_in_frontend", False)
         if not kwargs.pop("device_resize", True):
             return super()._preprocess(images, **kwargs)
         _validate_raw_pixels(images, kwargs)
         output = super()._preprocess(
             [torch.empty_like(image, device="meta") for image in images], **kwargs
         )
+        raw = [image.permute(1, 2, 0).unsqueeze(0).contiguous() for image in images]
+        if frontend:
+            device = cvcuda_frontend_device()
+            _require_qwen3_5_cvcuda()
+            output["pixel_values"] = cvcuda_pixels_to_cpu(
+                cvcuda_qwen3_5_patchify(
+                    raw,
+                    output["image_grid_thw"],
+                    device,
+                    patch_size=self.patch_size,
+                    temporal_patch_size=self.temporal_patch_size,
+                    merge_size=self.merge_size,
+                    is_video=False,
+                )
+            )
+            return output
         output["pixel_values"] = torch.empty(
             (0, output["pixel_values"].shape[-1]), dtype=torch.uint8
         )
-        output["pixel_values_raw"] = [
-            image.permute(1, 2, 0).unsqueeze(0).contiguous() for image in images
-        ]
+        output["pixel_values_raw"] = raw
         return output
 
 
@@ -181,18 +203,33 @@ class Qwen3_5CVCUDAVideoProcessor(Qwen3VLVideoProcessor):
 
     def _preprocess(self, videos: list[torch.Tensor], **kwargs) -> BatchFeature:
         """Keep HF's frame padding and pixel budgets, including per-frame caps."""
+        frontend = kwargs.pop("device_resize_in_frontend", False)
         if not kwargs.pop("device_resize", True):
             return super()._preprocess(videos, **kwargs)
         _validate_raw_pixels(videos, kwargs)
         output = super()._preprocess(
             [torch.empty_like(video, device="meta") for video in videos], **kwargs
         )
+        raw = [video.permute(0, 2, 3, 1).contiguous() for video in videos]
+        if frontend:
+            device = cvcuda_frontend_device()
+            _require_qwen3_5_cvcuda()
+            output["pixel_values_videos"] = cvcuda_pixels_to_cpu(
+                cvcuda_qwen3_5_patchify(
+                    raw,
+                    output["video_grid_thw"],
+                    device,
+                    patch_size=self.patch_size,
+                    temporal_patch_size=self.temporal_patch_size,
+                    merge_size=self.merge_size,
+                    is_video=True,
+                )
+            )
+            return output
         output["pixel_values_videos"] = torch.empty(
             (0, output["pixel_values_videos"].shape[-1]), dtype=torch.uint8
         )
-        output["pixel_values_videos_raw"] = [
-            video.permute(0, 2, 3, 1).contiguous() for video in videos
-        ]
+        output["pixel_values_videos_raw"] = raw
         return output
 
 

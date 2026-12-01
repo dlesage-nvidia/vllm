@@ -19,6 +19,11 @@ from transformers.models.cosmos3_edge.video_processing_cosmos3_edge import (
     Cosmos3EdgeVideoProcessor,
 )
 
+from vllm.transformers_utils.processors.cvcuda_utils import (
+    cvcuda_frontend_device,
+    cvcuda_pixels_to_cpu,
+)
+
 if TYPE_CHECKING:
     from typing import TypedDict as Cosmos3EdgeImageProcessorKwargs
     from typing import TypedDict as Cosmos3EdgeVideoProcessorInitKwargs
@@ -35,10 +40,12 @@ else:
 
 class Cosmos3EdgeImageKwargs(Cosmos3EdgeImageProcessorKwargs, total=False):
     device_resize: bool
+    device_resize_in_frontend: bool
 
 
 class Cosmos3EdgeVideoKwargs(Cosmos3EdgeVideoProcessorInitKwargs, total=False):
     device_resize: bool
+    device_resize_in_frontend: bool
 
 
 class Cosmos3EdgeProcessorKwargs(ProcessingKwargs, total=False):
@@ -114,19 +121,31 @@ class Cosmos3EdgeCVCUDAImageProcessor(Cosmos3EdgeImageProcessor):
         )
 
     def _preprocess(self, images, **kwargs) -> BatchFeature:
+        frontend = kwargs.pop("device_resize_in_frontend", False)
         if not kwargs.pop("device_resize", True):
             return super()._preprocess(images, **kwargs)
         transform = _raw_transform(self, images, kwargs)
         output = super()._preprocess(
             [torch.empty_like(image, device="meta") for image in images], **kwargs
         )
-        output["pixel_values"] = torch.empty(
-            (0, output["pixel_values"].shape[-1]), dtype=output["pixel_values"].dtype
-        )
-        output["pixel_values_raw"] = [
+        raw = [
             [image.permute(1, 2, 0).unsqueeze(0).contiguous(), transform.clone()]
             for image in images
         ]
+        if frontend:
+            output["pixel_values"] = cvcuda_pixels_to_cpu(
+                cvcuda_cosmos3_edge_patchify(
+                    raw,
+                    output["image_grid_thw"],
+                    cvcuda_frontend_device(),
+                    image_processor=self,
+                )
+            )
+            return output
+        output["pixel_values"] = torch.empty(
+            (0, output["pixel_values"].shape[-1]), dtype=output["pixel_values"].dtype
+        )
+        output["pixel_values_raw"] = raw
         return output
 
 
@@ -150,20 +169,32 @@ class Cosmos3EdgeCVCUDAVideoProcessor(Cosmos3EdgeVideoProcessor):
         )
 
     def _preprocess(self, videos, **kwargs) -> BatchFeature:
+        frontend = kwargs.pop("device_resize_in_frontend", False)
         if not kwargs.pop("device_resize", True):
             return super()._preprocess(videos, **kwargs)
         transform = _raw_transform(self, videos, kwargs)
         output = super()._preprocess(
             [torch.empty_like(video, device="meta") for video in videos], **kwargs
         )
+        raw = [
+            [video.permute(0, 2, 3, 1).contiguous(), transform.clone()]
+            for video in videos
+        ]
+        if frontend:
+            output["pixel_values_videos"] = cvcuda_pixels_to_cpu(
+                cvcuda_cosmos3_edge_patchify(
+                    raw,
+                    output["video_grid_thw"],
+                    cvcuda_frontend_device(),
+                    image_processor=self,
+                )
+            )
+            return output
         output["pixel_values_videos"] = torch.empty(
             (0, output["pixel_values_videos"].shape[-1]),
             dtype=output["pixel_values_videos"].dtype,
         )
-        output["pixel_values_videos_raw"] = [
-            [video.permute(0, 2, 3, 1).contiguous(), transform.clone()]
-            for video in videos
-        ]
+        output["pixel_values_videos_raw"] = raw
         return output
 
 

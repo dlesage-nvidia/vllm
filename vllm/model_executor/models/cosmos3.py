@@ -23,6 +23,11 @@ class Cosmos3ProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_processor(self, **kwargs):
         mm_config = self.ctx.get_mm_config()
         merged = mm_config.merge_mm_processor_kwargs(kwargs)
+        from vllm.transformers_utils.processors.cvcuda_utils import (
+            validate_cvcuda_frontend_resize,
+        )
+
+        validate_cvcuda_frontend_resize(merged, mm_config.mm_processor_kwargs or {})
         requested = merged.get("device_resize", False) or any(
             merged.get(scope, {}).get("device_resize", False)
             for scope in ("images_kwargs", "videos_kwargs")

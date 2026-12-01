@@ -159,6 +159,38 @@ Consecutive raw images with matching source shape, device, dtype and target grid
 
 Tests cover this actual 32-image processor-to-patchifier route, observe the real shared-helper batch shape without replacing its implementation, and require chunked/full-result equality and the same strict pixel criterion. CPU controls validate grouping, budgets, item order and stock grids. These are not observed serving vision-encoder batch32 acceptance, which still needs encoder input provenance and full model evaluation. Serving concurrency32 alone proves neither image-processor batching nor vision batching.
 
+#### Frontend CV-CUDA Preprocessing (Qwen3.5 and Cosmos3)
+
+Qwen3.5 dense/MoE, Cosmos3 Nano/Super reasoners, and Cosmos3 Edge can also
+resize and pack images and video frames in the frontend. Enable this placement
+at engine startup, alongside `device_resize`:
+
+```bash
+vllm serve Qwen/Qwen3.5-35B-A3B --mm-processor-kwargs \
+    '{"device_resize": true, "device_resize_in_frontend": true}'
+```
+
+The same kwargs apply to the supported Cosmos3 checkpoints. Both options remain
+off by default; `device_resize` alone keeps preprocessing in the model worker.
+Requests cannot enable frontend placement unless the engine opted in. They can
+still disable device resizing with `device_resize: false`.
+
+Frontend placement requires CUDA-enabled Torch and CV-CUDA in every process
+running the Hugging Face processor, with access to its current CUDA device.
+The frontend uses the existing CV-CUDA resize/patchify functions and HF metadata
+logic, then completes a blocking copy into compact, contiguous, pinned CPU
+pixels before returning. Only processed pixels, grids and metadata are sent to
+the model worker; raw source-resolution fields are omitted. The model does not
+resize those pixels again. Qwen3.5 and Cosmos3 Nano/Super retain model-side
+normalization; Edge's existing patchify normalization moves with patchify.
+
+This is CPU tensor transport, not GPU IPC. Aggregation and IPC can change host
+storage and pinning. Frontend CUDA contexts, scratch and the GPU-to-CPU copy
+introduce costs of their own. Existing worker workspace reservations and
+encoder-graph policies remain unchanged. End-to-end performance, memory and
+model accuracy must be validated for the chosen deployment; the option does
+not imply a speedup or memory reduction.
+
 #### Device Resizing (Cosmos3 Nano/Super Reasoner)
 
 The native `Cosmos3ForConditionalGeneration` reasoner has an opt-in CV-CUDA
@@ -176,7 +208,8 @@ The Cosmos resize adapter admits exact CV-CUDA `0.19.0` and `0.20.0` versions
 only. The module and installed distribution versions must match, and public
 `tvresize_into`, `reformat_into`, `as_tensor`, `as_stream`, and `Interp.CUBIC`
 must be available. This check runs lazily, once per process, on the first
-resize; importing `cvcuda` is never required by CPU or API-server paths. Private,
+resize; importing `cvcuda` is not required by the default CPU or engine-placement
+API-server paths. Frontend placement requires it in the frontend. Private,
 prerelease, postrelease, and `0.21.0` versions are rejected. The selected
 `0.20.0` comparison source is GitLab `rel/v0.20.x` commit
 `f4cd27d5d4ed73a4a134973d769aac8fd18e77dc`; version/API admission is not runtime,

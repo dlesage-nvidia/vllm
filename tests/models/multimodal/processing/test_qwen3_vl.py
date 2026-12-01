@@ -111,17 +111,22 @@ def test_qwen3_video_routing_schema_adds_vllm_compatibility_kwargs(
 
 
 @requires_cvcuda
+@pytest.mark.parametrize("device_resize_in_frontend", [False, True])
 @pytest.mark.parametrize(
     "model_id",
     ["Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-35B-A3B", "Qwen/Qwen3.5-122B-A10B"],
 )
-def test_qwen35_cvcuda_preserves_prompt_grids_and_timestamps(model_id):
+def test_qwen35_cvcuda_preserves_prompt_grids_and_timestamps(
+    model_id, device_resize_in_frontend
+):
     processors = []
     for device_resize in (False, True):
         ctx = build_model_context(
             model_id,
             mm_processor_kwargs={
                 "device_resize": device_resize,
+                "device_resize_in_frontend": device_resize
+                and device_resize_in_frontend,
                 "min_pixels": 4 * 32**2,
                 "max_pixels": 128 * 32**2,
             },
@@ -151,10 +156,18 @@ def test_qwen35_cvcuda_preserves_prompt_grids_and_timestamps(model_id):
     actual_data = actual["mm_kwargs"].get_data()
     for key in ("image_grid_thw", "video_grid_thw", "timestamps"):
         torch.testing.assert_close(actual_data[key], expected_data[key], rtol=0, atol=0)
-    assert "pixel_values" not in actual_data
-    assert "pixel_values_videos" not in actual_data
-    assert "pixel_values_raw" in actual_data
-    assert "pixel_values_videos_raw" in actual_data
+    for key in ("pixel_values", "pixel_values_videos"):
+        if device_resize_in_frontend:
+            assert key in actual_data
+            assert f"{key}_raw" not in actual_data
+            pixels = actual_data[key]
+            assert isinstance(pixels, torch.Tensor)
+            assert pixels.device.type == "cpu"
+            assert pixels.dtype == torch.uint8
+            assert pixels.numel() > 0
+        else:
+            assert key not in actual_data
+            assert f"{key}_raw" in actual_data
 
 
 @requires_cvcuda
