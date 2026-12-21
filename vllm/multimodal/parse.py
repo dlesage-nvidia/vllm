@@ -25,8 +25,10 @@ from vllm.utils.import_utils import LazyLoader
 
 from .audio import AudioResampler, AudioSpec, normalize_audio
 from .image import convert_image_mode, normalize_image
+from .image_decoders.nvimagecodec import NvImageCodecInput
 from .inputs import (
     AudioItem,
+    CudaIpcTensor,
     HfAudioItem,
     HfImageItem,
     HfVideoItem,
@@ -371,6 +373,8 @@ class ImageProcessorItems(ProcessorBatchItems[HfImageItem | None]):
 
         if isinstance(image, PILImage.Image):
             return ImageSize(*image.size)
+        if isinstance(image, NvImageCodecInput):
+            return ImageSize(image.width, image.height)
         if isinstance(image, (np.ndarray, torch.Tensor)):
             if image.ndim == 3 and image.shape[-1] in (1, 3, 4):
                 # HWC format (e.g. from np.array(PIL.Image)).
@@ -424,12 +428,14 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
         if video is None:
             raise ValueError(f"Cannot get length of cached video at {item_idx}")
 
-        return len(video)
+        return video.shape[0] if isinstance(video, CudaIpcTensor) else len(video)
 
     def get_frame_size(self, item_idx: int) -> ImageSize:
         video = self.get(item_idx)
         if video is None:
             raise ValueError(f"Cannot get size of cached video at {item_idx}")
+        if isinstance(video, CudaIpcTensor):
+            return ImageSize(video.shape[-1], video.shape[-2])
         if len(video) == 0:
             raise ValueError(f"Cannot get size of empty video at {item_idx}")
 

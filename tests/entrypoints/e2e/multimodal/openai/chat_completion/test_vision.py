@@ -2,6 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import os
+import signal
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 
 import httpx
@@ -26,6 +31,153 @@ MAXIMUM_IMAGES = 2
 IMAGE_BUDGET_TEST_SIDE = 128
 # Each image is charged four bytes per pixel. Either image fits on its own.
 IMAGE_BUDGET_TEST_LIMIT = 6 * IMAGE_BUDGET_TEST_SIDE**2
+
+
+@pytest.mark.skip_rust_frontend("nvImageCodec requires the Python frontend")
+def test_nvimagecodec_pooling_server_rejected_before_model_loading(tmp_path):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.cli.main",
+            "serve",
+            str(tmp_path),
+            "--runner",
+            "pooling",
+            "--convert",
+            "embed",
+            "--limit-mm-per-prompt",
+            '{"image": 1, "video": 0}',
+            "--media-io-kwargs",
+            '{"image": {"backend": "nvimagecodec"}}',
+        ],
+        env={**os.environ, "VLLM_TARGET_DEVICE": "cpu", "VLLM_USE_RUST_FRONTEND": "0"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert "requires the generation runner" in result.stderr, result.stderr
+
+
+@pytest.mark.skip_rust_frontend("nvImageCodec requires the Python frontend")
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="nvImageCodec requires NVIDIA CUDA"
+)
+@pytest.mark.parametrize(
+    "api_count,batch_cap,shutdown_signal",
+    [
+        pytest.param(1, 20, None, id="single-api"),
+        pytest.param(4, 2, None, id="four-api"),
+        pytest.param(1, 1, None, id="bounded-decoder-backpressure"),
+        pytest.param(4, 2, signal.SIGTERM, id="group-sigterm"),
+        pytest.param(1, 20, signal.SIGINT, id="group-sigint"),
+    ],
+)
+def test_nvimagecodec_startup_batch_cap_rejects_request_override(
+    api_count, batch_cap, shutdown_signal
+):
+    """A trusted request cannot enlarge the decoder or its startup reservation."""
+    model = "Qwen/Qwen3-VL-2B-Instruct-FP8"
+    args = [
+        "--revision",
+        "46485250d8854c0a9be4f1adbc67ca47e5bb6fa5",
+        "--api-server-count",
+        str(api_count),
+        "--renderer-num-workers",
+        "4",
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "4096",
+        "--max-num-seqs",
+        "1",
+        "--max-num-batched-tokens",
+        "4096",
+        "--kv-cache-memory-bytes",
+        str(16 * 1024**3),
+        "--limit-mm-per-prompt",
+        '{"image": 1, "video": 0}',
+        "--media-io-kwargs",
+        json.dumps(
+            {
+                "image": {
+                    "backend": "nvimagecodec",
+                    "batch_cap": batch_cap,
+                }
+            }
+        ),
+        "--mm-processor-cache-gb",
+        "0",
+        "--no-enable-prefix-caching",
+        "--trust-request-mm-kwargs",
+        "--enforce-eager",
+    ]
+    image_size = (3840, 2160) if batch_cap == 1 else (193, 97)
+    if batch_cap == 1:
+        args += [
+            "--mm-processor-kwargs",
+            '{"size": {"shortest_edge": 1024, "longest_edge": 589824}}',
+        ]
+    image_url = encode_image_url(Image.new("RGB", image_size, "red"), format="JPEG")
+    with RemoteOpenAIServer(model, args) as server, server.get_client() as client:
+        request = {
+            "model": model,
+            "temperature": 0,
+            "max_tokens": 8,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe the image."},
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                    ],
+                }
+            ],
+        }
+        baseline = client.chat.completions.create(**request)
+        assert baseline.usage.prompt_tokens > 0
+        assert baseline.usage.completion_tokens > 0
+        if batch_cap == 1:
+            no_retries = client.with_options(max_retries=0)
+            with ThreadPoolExecutor(max_workers=32) as executor:
+                responses = list(
+                    executor.map(
+                        lambda index: no_retries.chat.completions.create(**request),
+                        range(64),
+                    )
+                )
+            assert all(
+                response.usage.prompt_tokens == baseline.usage.prompt_tokens
+                and response.usage.completion_tokens > 0
+                for response in responses
+            )
+        incompatible_caps = (19,) if batch_cap == 20 else (batch_cap + 1, None)
+        for cap in incompatible_caps:
+            with pytest.raises(openai.BadRequestError, match="batch cap is fixed"):
+                client.chat.completions.create(
+                    **request,
+                    extra_body={"media_io_kwargs": {"image": {"batch_cap": cap}}},
+                )
+        equivalent_caps = (20, None) if batch_cap == 20 else (batch_cap,)
+        for cap in equivalent_caps:
+            equivalent = client.chat.completions.create(
+                **request,
+                extra_body={"media_io_kwargs": {"image": {"batch_cap": cap}}},
+            )
+            assert equivalent.usage.prompt_tokens == baseline.usage.prompt_tokens
+            assert equivalent.usage.completion_tokens > 0
+        with pytest.raises(
+            openai.BadRequestError, match="ownership is not configurable"
+        ):
+            client.chat.completions.create(
+                **request,
+                extra_body={"media_io_kwargs": {"image": {"ownership": "local"}}},
+            )
+        if shutdown_signal is not None:
+            os.killpg(server.proc.pid, shutdown_signal)
+            assert server.proc.wait(timeout=60) == 0
+    assert server.proc.returncode == 0
 
 
 def test_processor_only_cache_eviction_preserves_chat_logprobs():

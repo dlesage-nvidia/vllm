@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import multiprocessing as mp
 import sys
 import threading
 import time
@@ -9,7 +10,10 @@ import types
 import pytest
 import torch
 
+import vllm.multimodal.image_decoders.nvimagecodec as nvcodec
 from vllm.config.multimodal import MultiModalConfig
+from vllm.exceptions import RetryableRequestError
+from vllm.multimodal.cuda_ipc import CudaIpcConsumer, CudaIpcProducer, CudaIpcServer
 from vllm.multimodal.gpu_ipc_memory import (
     MultiModalGPUMemoryPool,
     get_mm_gpu_ipc_pool,
@@ -28,6 +32,101 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
 
 NVDEC_ENGINES = 7
+
+
+def _consume_ipc_pixels(directory, ticket, reading, finish, results):
+    consumer = CudaIpcConsumer(directory)
+
+    def read(pixels: torch.Tensor) -> torch.Tensor:
+        assert pixels.is_cuda
+        reading.set()
+        assert finish.wait(30)
+        return pixels.sum()
+
+    try:
+        with torch.cuda.stream(torch.cuda.Stream()):
+            result = consumer.consume(ticket, read)
+        results.put(result.item())
+    finally:
+        consumer.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("reader_exits", [False, True])
+def test_cuda_ipc_lease_requires_remote_completion(tmp_path, reader_exits):
+    ctx = mp.get_context("spawn")
+    reading, finish = ctx.Event(), ctx.Event()
+    results = ctx.Queue()
+    pool = MultiModalGPUMemoryPool(256)
+    producer = CudaIpcProducer(pool)
+    lease = producer.reserve(256)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        ticket = producer.publish(
+            torch.arange(256, dtype=torch.uint8, device="cuda"), lease
+        )
+    process = ctx.Process(
+        target=_consume_ipc_pixels,
+        args=(tmp_path, ticket, reading, finish, results),
+    )
+    tmp_path.chmod(0o700)
+    server = CudaIpcServer(tmp_path, producer)
+    process.start()
+    try:
+        assert reading.wait(30)
+        assert pool.available_bytes == 0
+        assert not producer.cancel(ticket)
+        with pytest.raises(RetryableRequestError, match="budget is exhausted"):
+            producer.reserve(256)
+        if reader_exits:
+            process.kill()
+            process.join(timeout=10)
+            assert not process.is_alive()
+            deadline = time.monotonic() + 10
+            while producer.is_healthy():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            with pytest.raises(RuntimeError, match="restart the server"):
+                producer.reserve(256)
+            assert pool.available_bytes == 0
+            return
+        finish.set()
+        assert results.get(timeout=30) == sum(range(256))
+        with pool.acquire(256, timeout=30):
+            assert pool.available_bytes == 0
+        assert pool.available_bytes == 256
+    finally:
+        if not reader_exits:
+            finish.set()
+        process.join(timeout=10)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=10)
+        server.close()
+        results.close()
+    assert process.exitcode == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_cuda_ipc_discard_of_unclaimed_ticket_returns_credit():
+    pool = MultiModalGPUMemoryPool(256)
+    producer = CudaIpcProducer(pool)
+    lease = producer.reserve(256)
+    ticket = producer.publish(torch.zeros(256, device="cuda", dtype=torch.uint8), lease)
+    torch.cuda.current_stream().synchronize()
+    assert producer.cancel(ticket)
+    assert pool.available_bytes == 256
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_cuda_ipc_unclaimed_expiry_returns_credit():
+    pool = MultiModalGPUMemoryPool(256)
+    producer = CudaIpcProducer(pool, offer_timeout=0)
+    producer.publish(
+        torch.zeros(256, device="cuda", dtype=torch.uint8), producer.reserve(256)
+    )
+    torch.cuda.current_stream().synchronize()
+    with producer.reserve(256):
+        assert pool.available_bytes == 0
 
 
 @pytest.fixture(autouse=True)
@@ -323,3 +422,101 @@ def test_frontend_decoder_slots_match_reservation(monkeypatch: pytest.MonkeyPatc
     assert reserve_mm_ipc_gpu_memory(
         64 * GiB_bytes, _mm_config(), api_process_count=3
     ) == 64 * GiB_bytes - _pynvvideocodec_decoder_budget(3, hw_decoders)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "api_process_count,workspace,reserved_bytes",
+    [(1, None, 2_465_685_504), (4, 640, 1_391_943_680)],
+)
+def test_nvimagecodec_batch_cap_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+    api_process_count: int,
+    workspace: int | None,
+    reserved_bytes: int,
+):
+    monkeypatch.setattr(nvcodec, "ensure_nvimagecodec_available", lambda: None)
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    mm_config = MultiModalConfig(
+        media_io_kwargs={
+            "image": {
+                "backend": "nvimagecodec",
+                "batch_cap": 1,
+                "workspace_reservation_mib": workspace,
+            }
+        }
+    )
+    assert (
+        reserve_mm_ipc_gpu_memory(
+            16 * GiB_bytes, mm_config, api_process_count=api_process_count
+        )
+        == 16 * GiB_bytes - reserved_bytes
+    )
+
+
+def test_nvimagecodec_memory_reservations(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        "vllm.multimodal.image_decoders.nvimagecodec.ensure_nvimagecodec_available",
+        lambda: None,
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    available_bytes = 16 * GiB_bytes
+    api_process_count = 2
+    reserved = (
+        nvcodec.get_nvimagecodec_non_context_bytes()
+        + nvcodec.NVIMAGECODEC_CUDA_CONTEXT_BYTES
+    )
+    mm_config = MultiModalConfig(media_io_kwargs={"image": {"backend": "nvimagecodec"}})
+    assert reserve_mm_ipc_gpu_memory(
+        available_bytes,
+        mm_config,
+        api_process_count=api_process_count,
+    ) == (available_bytes - reserved)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("with_video", [False, True])
+def test_shared_image_reservation_counts_one_owner(monkeypatch, with_video):
+    monkeypatch.setattr(nvcodec, "ensure_nvimagecodec_available", lambda: None)
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    media_kwargs = {"image": {"backend": "nvimagecodec"}}
+    expected = (
+        nvcodec.get_nvimagecodec_non_context_bytes()
+        + nvcodec.NVIMAGECODEC_CUDA_CONTEXT_BYTES
+    )
+    if with_video:
+        media_kwargs["video"] = {"backend": "deepstream"}
+        expected += 4 * (
+            PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES + PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES
+        )
+    config = MultiModalConfig(media_io_kwargs=media_kwargs)
+    assert (
+        reserve_mm_ipc_gpu_memory(16 * GiB_bytes, config, api_process_count=4)
+        == 16 * GiB_bytes - expected
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("api_process_count", "reserved_bytes"),
+    [(1, 2_337_505_280), (4, 2_337_505_280)],
+)
+def test_nvimagecodec_calibrated_workspace_reservation(
+    monkeypatch: pytest.MonkeyPatch, api_process_count: int, reserved_bytes: int
+):
+    monkeypatch.setattr(
+        "vllm.multimodal.image_decoders.nvimagecodec.ensure_nvimagecodec_available",
+        lambda: None,
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    mm_config = MultiModalConfig(
+        media_io_kwargs={
+            "image": {"backend": "nvimagecodec", "workspace_reservation_mib": 640}
+        }
+    )
+    assert (
+        reserve_mm_ipc_gpu_memory(
+            16 * GiB_bytes, mm_config, api_process_count=api_process_count
+        )
+        == 16 * GiB_bytes - reserved_bytes
+    )

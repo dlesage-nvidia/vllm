@@ -2334,11 +2334,13 @@ class EngineCoreProc(EngineCore):
         # Msgpack serialization decoding with optional tensor IPC receiver.
         # An in-process worker reads prompt embeddings from pinned memory.
         config = self.vllm_config
+        mm_config = config.model_config.multimodal_config
         add_request_decoder = MsgpackDecoder(
             EngineCoreRequest,
             share_mem=not config.model_config.enable_prompt_embeds
             or config.parallel_config.distributed_executor_backend != "uni",
             oob_tensor_provider=self.tensor_ipc_receiver,
+            allow_cuda_ipc_refs=bool(mm_config and mm_config.frontend_cuda_ipc_dir),
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
 

@@ -316,6 +316,9 @@ class FrontendArgs(BaseFrontendArgs):
     """Host name."""
     port: int = 8000
     """Port number."""
+    frontend_cuda_ipc: bool = False
+    """Resize supported Nemotron media in the GPU decoder process and pass
+    the result to the colocated engine with CUDA IPC. Experimental."""
     mm_tensor_refs_config: MMTensorRefsConfig | None = None
     """Enable `features.kwargs_refs` in `/inference/v1/generate`, which loads
     processed multimodal tensors that clients upload to an S3-compatible store
@@ -588,6 +591,18 @@ def validate_parsed_serve_args(args: argparse.Namespace):
             args.reasoning_parser or args.structured_outputs_config.reasoning_parser
         )
 
+    image_io_kwargs = (getattr(args, "media_io_kwargs", None) or {}).get("image", {})
+    if image_io_kwargs.get("backend") == "nvimagecodec" and args.runner == "pooling":
+        raise ValueError(
+            "The nvimagecodec image backend requires the generation runner."
+        )
+    if image_io_kwargs.get("backend") == "nvimagecodec" and (
+        getattr(args, "headless", False)
+        or getattr(args, "launch_component", None) == "render"
+    ):
+        raise ValueError(
+            "The nvimagecodec image backend requires a GPU-capable API process."
+        )
     # Ensure that the chat template is valid; raises if it likely isn't
     validate_chat_template(args.chat_template)
     if args.chat_template is not None and "hf" in (

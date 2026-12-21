@@ -16,7 +16,7 @@ import msgspec
 import numpy as np
 import torch
 import zmq
-from msgspec import msgpack
+from msgspec import convert, msgpack
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import core_schema
 
@@ -24,6 +24,7 @@ from vllm import envs
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import (
     BaseMultiModalField,
+    CudaIpcTensor,
     MultiModalBatchedField,
     MultiModalFieldConfig,
     MultiModalFieldElem,
@@ -149,6 +150,8 @@ class MsgpackEncoder:
         self,
         size_threshold: int | None = None,
         oob_tensor_consumer: OOBTensorConsumer | None = None,
+        *,
+        allow_cuda_ipc_refs: bool = False,
     ):
         if size_threshold is None:
             size_threshold = envs.VLLM_MSGPACK_ZERO_COPY_THRESHOLD
@@ -159,6 +162,7 @@ class MsgpackEncoder:
         self.aux_buffers: list[bytestr] | None = None
         self.size_threshold = size_threshold
         self.oob_tensor_consumer = oob_tensor_consumer
+        self.allow_cuda_ipc_refs = allow_cuda_ipc_refs
         if envs.VLLM_ALLOW_INSECURE_SERIALIZATION:
             _log_insecure_serialization_warning()
 
@@ -288,9 +292,15 @@ class MsgpackEncoder:
             "field": self._encode_mm_field(elem.field),
         }
 
-    def _encode_nested_tensors(self, nt: NestedTensors) -> Any:
+    def _encode_nested_tensors(self, nt: NestedTensors | CudaIpcTensor) -> Any:
         if isinstance(nt, torch.Tensor):
             return self._encode_tensor(nt)
+        if isinstance(nt, CudaIpcTensor):
+            if not self.allow_cuda_ipc_refs:
+                raise ValueError(
+                    "Frontend CUDA IPC requires the local engine transport"
+                )
+            return {"cuda_ipc": nt}
         if isinstance(nt, (int, float)):
             # Although it violates NestedTensors type, MultiModalKwargs
             # values are sometimes floats.
@@ -324,6 +334,8 @@ class MsgpackDecoder:
         t: Any | None = None,
         share_mem: bool = True,
         oob_tensor_provider: OOBTensorProvider | None = None,
+        *,
+        allow_cuda_ipc_refs: bool = False,
     ):
         self.share_mem = share_mem
         self.pin_tensors = PIN_MEMORY
@@ -333,6 +345,7 @@ class MsgpackDecoder:
         )
         self.aux_buffers: Sequence[bytestr] = ()
         self.oob_tensor_provider = oob_tensor_provider
+        self.allow_cuda_ipc_refs = allow_cuda_ipc_refs
         if envs.VLLM_ALLOW_INSECURE_SERIALIZATION:
             _log_insecure_serialization_warning()
 
@@ -453,6 +466,13 @@ class MsgpackDecoder:
         return MultiModalFieldElem(**obj)
 
     def _decode_nested_tensors(self, obj: Any) -> NestedTensors:
+        """Decode model inputs, including opaque references for the IPC fields."""
+        if isinstance(obj, dict) and obj.keys() == {"cuda_ipc"}:
+            if not self.allow_cuda_ipc_refs:
+                raise ValueError(
+                    "Frontend CUDA IPC requires the local engine transport"
+                )
+            return cast(NestedTensors, convert(obj["cuda_ipc"], CudaIpcTensor))
         if isinstance(obj, (int, float)):
             # Although it violates NestedTensors type, MultiModalKwargs
             # values are sometimes floats.

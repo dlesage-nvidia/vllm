@@ -4,6 +4,8 @@
 import argparse
 import signal
 import time
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 
 import uvloop
 
@@ -26,6 +28,7 @@ from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.network_utils import get_tcp_uri
 from vllm.utils.numa_utils import resolve_numa_bind
 from vllm.utils.system_utils import get_mp_context
@@ -166,11 +169,20 @@ class ServeSubcommand(CLISubcommand):
             )
             args.api_server_count = 1
 
+        frontend_cuda_ipc = getattr(args, "frontend_cuda_ipc", False)
+        if frontend_cuda_ipc and (
+            is_multi_port
+            or starts_headless(args)
+            or rust_frontend_path
+            or args.grpc_port
+        ):
+            raise ValueError("--frontend-cuda-ipc requires the local Python frontend")
+
         if is_multi_port:
             run_dp_supervisor(args)
         elif starts_headless(args):
             run_headless(args)
-        elif args.api_server_count > 1 or rust_frontend_path:
+        elif args.api_server_count > 1 or rust_frontend_path or frontend_cuda_ipc:
             run_multi_api_server(args)
         else:
             # Single API server (this process).
@@ -344,6 +356,16 @@ def run_headless(args: argparse.Namespace):
 
 
 def run_multi_api_server(args: argparse.Namespace):
+    with ExitStack() as stack:
+        frontend_cuda_ipc_dir = None
+        if getattr(args, "frontend_cuda_ipc", False):
+            frontend_cuda_ipc_dir = stack.enter_context(
+                TemporaryDirectory(prefix="vmm-", dir="/tmp")
+            )
+        _run_multi_api_server(args, frontend_cuda_ipc_dir)
+
+
+def _run_multi_api_server(args: argparse.Namespace, frontend_cuda_ipc_dir: str | None):
     assert not args.headless
     rust_frontend_path = (
         envs.VLLM_RUST_FRONTEND_PATH if envs.VLLM_USE_RUST_FRONTEND else None
@@ -394,6 +416,11 @@ def run_multi_api_server(args: argparse.Namespace):
 
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+
+    if frontend_cuda_ipc_dir is not None:
+        from vllm.multimodal.cuda_ipc import configure_serving_cuda_ipc
+
+        configure_serving_cuda_ipc(vllm_config, frontend_cuda_ipc_dir)
 
     if num_api_servers > 1 and envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
         raise ValueError(
@@ -454,6 +481,22 @@ def run_multi_api_server(args: argparse.Namespace):
             )
         else:
             # Start API server(s).
+            mm_config = vllm_config.model_config.multimodal_config
+            image_decoder_device_index = 0
+            image_decoder_interleaved_output = False
+            if mm_config is not None and mm_config.use_gpu_image_backend():
+                from vllm.multimodal.image_decoders.nvimagecodec import (
+                    get_nvimagecodec_interleaved_output,
+                )
+                from vllm.multimodal.media.image import _nvimagecodec_device_index
+
+                image_decoder_device_index = _nvimagecodec_device_index(
+                    parallel_config.assigned_physical_gpu_ids
+                )
+                image_decoder_interleaved_output = get_nvimagecodec_interleaved_output(
+                    vllm_config.model_config.hf_config.model_type
+                )
+
             api_server_manager = APIServerProcessManager(
                 listen_address=listen_address,
                 sock=sock,
@@ -463,6 +506,15 @@ def run_multi_api_server(args: argparse.Namespace):
                 output_listeners=zmq_listeners.outputs,
                 stats_update_address=stats_update_address,
                 tensor_queue=engine_launch.tensor_queue,
+                image_decoder_device_index=image_decoder_device_index,
+                image_decoder_interleaved_output=image_decoder_interleaved_output,
+                frontend_cuda_ipc_dir=frontend_cuda_ipc_dir,
+                image_ipc_budget_bytes=(
+                    int(mm_config.mm_ipc_gpu_memory_gb * GiB_bytes)
+                    // (num_api_servers + 1)
+                    if frontend_cuda_ipc_dir is not None and mm_config is not None
+                    else 0
+                ),
             )
 
         # Set frontend processes to watch during engine startup.
@@ -489,8 +541,18 @@ def run_multi_api_server(args: argparse.Namespace):
                 deadline if deadline is None else max(deadline - time.monotonic(), 0.0)
             )
 
-        api_server_manager.shutdown(timeout=timeout)
-        if local_engine_manager:
-            local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
-        if coordinator:
-            coordinator.shutdown(timeout=to_timeout(shutdown_by))
+        if frontend_cuda_ipc_dir is None:
+            api_server_manager.shutdown(timeout=timeout)
+        try:
+            if local_engine_manager:
+                local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
+                if frontend_cuda_ipc_dir is not None and isinstance(
+                    local_engine_manager, CoreEngineProcManager
+                ):
+                    for process in local_engine_manager.processes:
+                        process.join()
+        finally:
+            if frontend_cuda_ipc_dir is not None:
+                api_server_manager.shutdown(timeout=to_timeout(shutdown_by))
+            if coordinator:
+                coordinator.shutdown(timeout=to_timeout(shutdown_by))

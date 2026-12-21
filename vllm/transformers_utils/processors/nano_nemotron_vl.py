@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache, cached_property
-from typing import Any, TypeVar
+from typing import Any, TypeAlias, TypeVar
 
 import einops
 import numpy as np
@@ -22,13 +22,13 @@ import regex as re
 import torch
 from PIL import Image
 from transformers import BatchFeature, PreTrainedConfig, TensorType
-from transformers.image_transforms import to_pil_image
 
 from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.model_executor.models.parakeet import ParakeetExtractor
-from vllm.multimodal.inputs import AudioItem
+from vllm.multimodal.image_decoders.nvimagecodec import NvImageCodecInput
+from vllm.multimodal.inputs import AudioItem, CudaIpcTensor
 from vllm.multimodal.processing.context import is_profiling_media
 from vllm.multimodal.processing.processor import PromptUpdateDetails, cached_encode
 from vllm.multimodal.video_prune.evs import compute_retained_tokens_count
@@ -40,6 +40,7 @@ from .internvl import calculate_internvl_targets, get_internvl_target_ratios
 logger = init_logger(__name__)
 
 _T = TypeVar("_T")
+ImageInput: TypeAlias = Image.Image | torch.Tensor
 
 
 IMG_START = "<img>"
@@ -152,6 +153,8 @@ def cvcuda_bicubic_resize(
     size: tuple[int, int],
     device: torch.device,
     max_chunk_bytes: int = 256 * 1024 * 1024,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """GPU counterpart of `_bicubic_resize_and_normalize` with
     `do_cpu_normalize=False`.
@@ -162,10 +165,26 @@ def cvcuda_bicubic_resize(
     chunks of at most *max_chunk_bytes*, from host memory on a separate stream,
     so the caller waits for the copy but not for work queued on the current
     stream. The resize is queued on the current stream, after the upload.
+    An optional caller-owned destination receives the pixels directly.
     """
     import cvcuda
 
     torch_stream = torch.cuda.current_stream(device)
+    num_frames, height, width, _ = frames.shape
+    output_shape = (num_frames, 3, *size)
+    if out is None:
+        out = torch.empty(output_shape, dtype=torch.uint8, device=device)
+    elif (
+        out.shape != output_shape
+        or out.dtype != torch.uint8
+        or out.device != torch_stream.device
+        or not out.is_contiguous()
+        or out.untyped_storage().data_ptr() == frames.untyped_storage().data_ptr()
+    ):
+        raise ValueError(
+            "Resize output must be non-aliasing contiguous CUDA uint8 NCHW"
+        )
+
     stream = cvcuda.as_stream(torch_stream)
     # CUDA Array Interface v3 numbers the legacy default stream 1.
     stream_id = torch_stream.cuda_stream or 1
@@ -189,8 +208,6 @@ def cvcuda_bicubic_resize(
         )
         _cvcuda_scratch_reserved.add(torch_stream.device_index)
 
-    num_frames, height, width, _ = frames.shape
-    out = torch.empty((num_frames, 3, *size), dtype=torch.uint8, device=device)
     upload = (
         _upload_stream(torch_stream.device_index)
         if frames.device.type == "cpu"
@@ -234,8 +251,34 @@ def cvcuda_bicubic_resize(
     return out
 
 
-def _pil_to_nhwc_tensor(image: Image.Image) -> torch.Tensor:
-    """Convert a PIL image to a 4-D NHWC tensor suitable for compiled ops."""
+def _get_image_size(image: ImageInput) -> tuple[int, int]:
+    if isinstance(image, Image.Image):
+        return image.size
+    if isinstance(image, NvImageCodecInput):
+        return image.width, image.height
+    if (
+        not isinstance(image, torch.Tensor)
+        or image.device.type != "cpu"
+        or image.dtype != torch.uint8
+        or image.ndim != 3
+        or image.shape[0] != 3
+        or not (
+            image.is_contiguous()
+            or image.unsqueeze(0).is_contiguous(memory_format=torch.channels_last)
+        )
+    ):
+        raise ValueError(
+            "Nemotron tensor images require dense CPU uint8 CHW RGB "
+            "with planar or interleaved storage."
+        )
+    return image.shape[2], image.shape[1]
+
+
+def _image_to_nhwc_tensor(image: ImageInput) -> torch.Tensor:
+    """Expose a raw NHWC view without copying decoded CHW image storage."""
+    if isinstance(image, torch.Tensor):
+        _get_image_size(image)
+        return image.permute(1, 2, 0).unsqueeze(0)
     array = np.asarray(
         image.convert("RGB") if image.mode != "RGB" else image, dtype=np.uint8
     )
@@ -243,7 +286,7 @@ def _pil_to_nhwc_tensor(image: Image.Image) -> torch.Tensor:
 
 
 def dynamic_preprocess(
-    image: Image.Image,
+    image: ImageInput,
     *,
     image_size: int = 512,
     max_num_tiles: int = 12,
@@ -253,7 +296,7 @@ def dynamic_preprocess(
     do_cpu_normalize: bool = True,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    orig_width, orig_height = image.size
+    orig_width, orig_height = _get_image_size(image)
 
     target_ratios = get_internvl_target_ratios(1, max_num_tiles)
 
@@ -265,7 +308,7 @@ def dynamic_preprocess(
         use_thumbnail=False,
     )
 
-    tensor = _pil_to_nhwc_tensor(image)
+    tensor = _image_to_nhwc_tensor(image)
 
     resized_img = _bicubic_resize_and_normalize(
         tensor,
@@ -501,7 +544,7 @@ class DynamicResolutionImageTiler:
 
     @dataclass(slots=True)
     class DynamicResolutionParams:
-        media: Image.Image
+        media: ImageInput
         num_tiles: int
         num_embeddings: int
         patch_size: tuple[int, int]
@@ -532,7 +575,7 @@ class DynamicResolutionImageTiler:
         params: DynamicResolutionParams,
         dtype: torch.dtype = torch.float32,
     ) -> list[torch.Tensor]:
-        tensor = _pil_to_nhwc_tensor(params.media)
+        tensor = _image_to_nhwc_tensor(params.media)
         resized_img = _bicubic_resize_and_normalize(
             tensor,
             size=self.get_target_size(params),
@@ -545,7 +588,7 @@ class DynamicResolutionImageTiler:
 
     def process_media(
         self,
-        media: Image.Image,
+        media: ImageInput,
         num_tokens_available: int,
     ) -> tuple[DynamicResolutionParams, int]:
         """Process a single media item and return its parameters.
@@ -558,10 +601,7 @@ class DynamicResolutionImageTiler:
 
         """
         current_num_tokens_available = num_tokens_available
-        assert isinstance(media, Image.Image), (
-            "Dynamic resolution is only supported for image media"
-        )
-        orig_width, orig_height = media.width, media.height
+        orig_width, orig_height = _get_image_size(media)
         closest_patch_height = round(orig_height / self._patch_size + 0.5)
         closest_patch_width = round(orig_width / self._patch_size + 0.5)
         patches = closest_patch_height * closest_patch_width
@@ -633,7 +673,7 @@ class DynamicResolutionImageTiler:
 
     def compute_params(
         self,
-        media_list: list[Image.Image],
+        media_list: list[ImageInput],
         num_tokens_available: int,
     ) -> list[DynamicResolutionParams]:
         """Compute parameters for all media with iterative token budgeting.
@@ -739,8 +779,8 @@ class DynamicResolutionImageTiler:
             return x
 
         imgs = [rearrange_img(img) for img in images]
-        pixel_values_flat = torch.cat(imgs, dim=0).unsqueeze(0)
-        return pixel_values_flat
+        packed = imgs[0].contiguous() if len(imgs) == 1 else torch.cat(imgs)
+        return packed.unsqueeze(0)
 
 
 class BaseNanoNemotronVLProcessor(ABC):
@@ -849,17 +889,18 @@ class BaseNanoNemotronVLProcessor(ABC):
 
     def _estimate_image_resize_bytes(
         self,
-        images: Sequence[Image.Image],
+        images: Sequence[ImageInput],
         resize_sizes: Sequence[tuple[int, int]],
         pixels: int,
         *,
         concatenates: bool = False,
     ) -> int:
+        source_sizes = [_get_image_size(image) for image in images]
         if self.do_cpu_normalize:
             dtype = self.dtype or torch.float32
             itemsize = max(torch.float32.itemsize, dtype.itemsize)
             scratch_pixels = max(
-                (image.width * image.height for image in images), default=0
+                (width * height for width, height in source_sizes), default=0
             )
             scratch_itemsize = torch.float32.itemsize
         else:
@@ -868,8 +909,10 @@ class BaseNanoNemotronVLProcessor(ABC):
             # interpolation buffer and the contiguous output's layout copy.
             scratch_pixels = max(
                 (
-                    image.width * image.height + max(image.height, height) * width
-                    for image, (height, width) in zip(images, resize_sizes, strict=True)
+                    source_w * source_h + max(source_h, height) * width
+                    for (source_w, source_h), (height, width) in zip(
+                        source_sizes, resize_sizes, strict=True
+                    )
                 ),
                 default=0,
             )
@@ -890,7 +933,7 @@ class BaseNanoNemotronVLProcessor(ABC):
 
     def _images_to_pixel_values_lst(
         self,
-        images: list[Image.Image],
+        images: list[ImageInput],
         max_num_tiles: int,
     ) -> list[torch.Tensor]:
         limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
@@ -898,13 +941,13 @@ class BaseNanoNemotronVLProcessor(ABC):
             target_ratios = get_internvl_target_ratios(1, max_num_tiles)
             tilings = [
                 calculate_internvl_targets(
-                    orig_width=image.width,
-                    orig_height=image.height,
+                    orig_width=source_w,
+                    orig_height=source_h,
                     target_ratios=target_ratios,
                     image_size=self.image_size,
                     use_thumbnail=self.use_thumbnail,
                 )
-                for image in images
+                for source_w, source_h in map(_get_image_size, images)
             ]
             num_patches = sum(count for count, _, _ in tilings)
             size_bytes = self._estimate_image_resize_bytes(
@@ -934,14 +977,20 @@ class BaseNanoNemotronVLProcessor(ABC):
     def _preprocess_image(
         self,
         text: list[str],
-        images: list[Image.Image],
+        images: list[ImageInput],
         max_num_tiles: int,
     ) -> tuple[list[str], dict[str, Any]]:
         if len(images) == 0:
             return text, {}
 
-        images = [to_pil_image(image) for image in images]
         image_inputs: dict[str, Any]
+        deferred = any(isinstance(image, NvImageCodecInput) for image in images)
+        if deferred and (
+            len(images) != 1 or not self.device_resize or not self.dynamic_tiler
+        ):
+            raise ValueError(
+                "CUDA IPC JPEG decode requires one dynamic-resolution image"
+            )
         if tiler := self.dynamic_tiler:
             sans_images = text[0].replace("<image>", "")
             text_prompt_length = len(
@@ -953,8 +1002,16 @@ class BaseNanoNemotronVLProcessor(ABC):
             imgs_sizes = [tiler.get_target_size(p) for p in params]
             limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
             if limit > 0 and not is_profiling_media():
-                if self.device_resize:
-                    source_pixels = sum(p.media.width * p.media.height for p in params)
+                if deferred:
+                    size_bytes = self._estimate_image_resize_bytes(
+                        images,
+                        imgs_sizes,
+                        sum(height * width for height, width in imgs_sizes),
+                    )
+                elif self.device_resize:
+                    source_pixels = sum(
+                        width * height for width, height in map(_get_image_size, images)
+                    )
                     size_bytes = source_pixels * 3 * torch.uint8.itemsize
                 else:
                     resized_pixels = sum(height * width for height, width in imgs_sizes)
@@ -966,15 +1023,26 @@ class BaseNanoNemotronVLProcessor(ABC):
                         if self.do_cpu_normalize
                         else torch.uint8
                     )
-                    # Packing retains resized images, rearranged patches, and the
-                    # concatenated output after the resize scratch is released.
                     output_bytes = resized_pixels * 3 * output_dtype.itemsize
-                    size_bytes = max(size_bytes, 3 * output_bytes)
+                    packing_buffers = 2 if len(images) == 1 else 3
+                    size_bytes = max(size_bytes, packing_buffers * output_bytes)
                 self._validate_image_preprocessing_budget(size_bytes, limit)
             pixel_values: list[torch.Tensor] | torch.Tensor
-            if self.device_resize:
-                pixel_values = [_pil_to_nhwc_tensor(p.media)[0] for p in params]
+            if deferred:
+                from vllm.multimodal.media.image import decode_jpeg_for_cuda_ipc
+
+                height, width = imgs_sizes[0]
+                pixel_values = [
+                    decode_jpeg_for_cuda_ipc(
+                        images[0], (height, width, self.config.patch_size)
+                    )
+                ]
+                num_tokens_per_image = [params[0].num_embeddings]
+                pixels_key = "pixel_values_ipc"
+            elif self.device_resize:
+                pixel_values = [_image_to_nhwc_tensor(p.media)[0] for p in params]
                 num_tokens_per_image = [p.num_embeddings for p in params]
+                pixels_key = "pixel_values_raw"
             else:
                 pixel_values_lst, num_tokens_per_image = tiler.get_image_tensors(
                     params, dtype=self.dtype
@@ -982,15 +1050,13 @@ class BaseNanoNemotronVLProcessor(ABC):
                 pixel_values = DynamicResolutionImageTiler.stack(
                     pixel_values_lst, self.config.patch_size
                 )[0]
+                pixels_key = "pixel_values_flat"
             image_num_patches = torch.tensor(
                 [
                     (height // self.config.patch_size)
                     * (width // self.config.patch_size)
                     for height, width in imgs_sizes
                 ]
-            )
-            pixels_key = (
-                "pixel_values_raw" if self.device_resize else "pixel_values_flat"
             )
             image_inputs = {
                 pixels_key: pixel_values,
@@ -1049,7 +1115,7 @@ class BaseNanoNemotronVLProcessor(ABC):
     def __call__(
         self,
         text: str | list[str] | None = None,
-        images: Image.Image | list[Image.Image] | None = None,
+        images: ImageInput | list[ImageInput] | None = None,
         *,
         return_tensors: str | TensorType | None = None,
         max_num_tiles: int | None = None,
@@ -1193,13 +1259,13 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
             for video in videos
         ]
 
-    def _video_frame_size(self, video: npt.NDArray) -> tuple[int, int]:
+    def get_video_frame_size(self, orig_h: int, orig_w: int) -> tuple[int, int]:
         """Target (height, width) of the frames, as in `video_to_pixel_values`."""
         if self.video_target_num_patches is None:
             return self.image_size, self.image_size
         width, height, _ = get_video_target_size_and_feature_size(
-            orig_w=video.shape[2],
-            orig_h=video.shape[1],
+            orig_w=orig_w,
+            orig_h=orig_h,
             target_patches=self.video_target_num_patches,
             maintain_aspect_ratio=self.video_maintain_aspect_ratio,
             patch_size=self.config.patch_size,
@@ -1218,12 +1284,22 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         videos_lst = [v[0] for v in videos]
         video_metadata_lst = [v[1] for v in videos]
 
-        if self.device_resize:
+        ipc_video = any(isinstance(video, CudaIpcTensor) for video in videos_lst)
+        if ipc_video:
+            if len(videos_lst) != 1 or not self.device_resize:
+                raise ValueError("CUDA IPC requires one GPU-resized video")
+            pixel_values_lst_video = videos_lst
+            frame_sizes = [tuple(videos_lst[0].shape[-2:])]
+            pixels_key = "pixel_values_ipc_video"
+        elif self.device_resize:
             # The model resizes the decoded frames on its device.
             pixel_values_lst_video = [
                 torch.from_numpy(np.ascontiguousarray(video)) for video in videos_lst
             ]
-            frame_sizes = [self._video_frame_size(video) for video in videos_lst]
+            frame_sizes = [
+                self.get_video_frame_size(*video.shape[1:3]) for video in videos_lst
+            ]
+            pixels_key = "pixel_values_raw_video"
         else:
             pixel_values_lst_video = self._videos_to_pixel_values_lst(
                 videos_lst,
@@ -1232,6 +1308,7 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
             frame_sizes = [
                 (pv.shape[-2], pv.shape[-1]) for pv in pixel_values_lst_video
             ]
+            pixels_key = "pixel_values_flat_video"
 
         # We use frame duration in milliseconds (as integer) to ensure
         # we have consistent timestamps calculation. At preprocessing
@@ -1245,15 +1322,12 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         frames_indices_lst = [
             metadata["frames_indices"] for metadata in video_metadata_lst
         ]
-        video_num_patches = torch.tensor([len(item) for item in pixel_values_lst_video])
+        video_num_patches = torch.tensor(
+            [item.shape[0] for item in pixel_values_lst_video]
+        )
 
         # One tensor per video: videos that keep their aspect ratio can differ
         # in frame size. Normalization is already fused into the resize above.
-        pixels_key = (
-            "pixel_values_raw_video"
-            if self.device_resize
-            else "pixel_values_flat_video"
-        )
         video_inputs: dict[str, Any] = {
             pixels_key: pixel_values_lst_video,
             "video_frame_sizes": torch.tensor(frame_sizes),
@@ -1355,7 +1429,7 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
     def __call__(
         self,
         text: str | list[str] | None = None,
-        images: Image.Image | list[Image.Image] | None = None,
+        images: ImageInput | list[ImageInput] | None = None,
         videos: tuple[npt.NDArray, dict[str, Any]]
         | list[tuple[npt.NDArray, dict[str, Any]]]
         | None = None,
@@ -1403,7 +1477,11 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         # Videos of different sizes can't be stacked: bypass BatchFeature.
         video_pixels = {
             key: combined_inputs.pop(key)
-            for key in ("pixel_values_raw_video", "pixel_values_flat_video")
+            for key in (
+                "pixel_values_raw_video",
+                "pixel_values_flat_video",
+                "pixel_values_ipc_video",
+            )
             if key in combined_inputs
         }
 

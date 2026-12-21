@@ -3610,6 +3610,78 @@ class VllmConfig:
         )
         self.model_config.max_model_len = draft_max_model_len
 
+    def _validate_nvimagecodec_frontend(self) -> None:
+        model_config = self.model_config
+        if model_config is None:
+            return
+        mm_config = model_config.multimodal_config
+        if mm_config is None or not mm_config.use_gpu_image_backend():
+            return
+        if model_config.runner_type != "generate":
+            raise ValueError(
+                "The nvimagecodec image backend requires the generation runner."
+            )
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_cuda():
+            raise ValueError(
+                "The nvimagecodec image backend requires an NVIDIA CUDA platform."
+            )
+        if model_config.hf_config.model_type not in (
+            "qwen3_vl",
+            "qwen3_5",
+            "qwen3_5_moe",
+            "NemotronH_Nano_Omni_Reasoning_V3",
+            "nemotron_h_omni",
+            "cosmos3_omni",
+            "cosmos3_edge",
+        ):
+            raise ValueError(
+                "The nvimagecodec image backend currently supports only "
+                "Qwen3-VL, Qwen3.5 dense or MoE, Nemotron 3 Nano Omni, "
+                "Nemotron 3.5 Super VL, and Cosmos 3 Nano, Super or Edge models."
+            )
+        if (
+            mm_config.get_limit_per_prompt("image") != 1
+            or mm_config.get_limit_per_prompt("video") != 0
+        ):
+            # The pinned-output budget must never make one request wait for a
+            # later image while that request retains an earlier output.
+            raise ValueError(
+                "The nvimagecodec image backend requires "
+                '--limit-mm-per-prompt \'{"image": 1, "video": 0}\'.'
+            )
+        mm_config._validate_nvimagecodec_processor_kwargs(
+            mm_config.mm_processor_kwargs or {}
+        )
+        if (
+            self.parallel_config.use_ray
+            or self.parallel_config.data_parallel_backend == "ray"
+        ):
+            raise ValueError(
+                "The nvimagecodec image backend does not support the Ray "
+                "distributed executor because the frontend GPU is not placed "
+                "or memory-accounted by Ray."
+            )
+        if envs.VLLM_USE_RUST_FRONTEND:
+            raise ValueError(
+                "The nvimagecodec image backend does not support the Rust "
+                "frontend, which has a separate image-loading path."
+            )
+        from vllm.multimodal.image_decoders.nvimagecodec import (
+            get_nvimagecodec_batch_cap,
+        )
+
+        get_nvimagecodec_batch_cap(
+            batch_cap=mm_config.media_io_kwargs.get("image", {}).get("batch_cap"),
+        )
+        if self.parallel_config.data_parallel_size != 1:
+            raise ValueError("The nvImageCodec GPU owner requires data_parallel_size=1")
+        import sys
+
+        if sys.platform != "linux":
+            raise ValueError("The nvImageCodec GPU owner requires Linux shared memory")
+
     def _get_model_runner_unsupported_features(self) -> list[str]:
         """Collect features the GPU model runner does not support."""
         unsupported: list[str] = []

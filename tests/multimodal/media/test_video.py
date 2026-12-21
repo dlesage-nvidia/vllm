@@ -6,6 +6,7 @@ import sys
 import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -21,13 +22,16 @@ from vllm.assets.video import (
     video_to_ndarrays,
     video_to_pil_images_list,
 )
+from vllm.multimodal.inputs import CudaIpcTensor
 from vllm.multimodal.media import ImageMediaIO, VideoMediaIO
 from vllm.multimodal.media.base import MediaDecodedBudget
 from vllm.multimodal.video import (
     PYNVVIDEOCODEC_VIDEO_BACKEND,
     VIDEO_LOADER_REGISTRY,
+    DecodedFrames,
     VideoLoader,
 )
+from vllm.multimodal.video_decoders import charge_sampled_frames
 from vllm.multimodal.video_decoders.pynvvideocodec import (
     PyNvVideoCodecVideoBackendMixin,
     _pynvvc_frames_to_nhwc,
@@ -62,6 +66,32 @@ def test_video_request_budget_counts_torch_frames(monkeypatch: pytest.MonkeyPatc
 
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
         video_io.load_bytes(b"video")
+
+
+@VIDEO_LOADER_REGISTRY.register("test_cuda_ipc_frames")
+class CudaIpcFramesVideoLoader(VideoLoader):
+    @classmethod
+    def load_bytes(
+        cls, data: bytes, num_frames: int = -1, **kwargs
+    ) -> tuple[DecodedFrames, dict[str, Any]]:
+        charge_sampled_frames(num_frames, 4, 4)
+        reference = CudaIpcTensor(bytes(16), bytes(16), (num_frames, 2, 2, 3))
+        return cast(DecodedFrames, reference), {}
+
+
+def test_video_request_budget_keeps_sampled_charge_for_cuda_ipc_reference():
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(
+        ImageMediaIO(decoded_budget=budget),
+        num_frames=2,
+        video_backend="test_cuda_ipc_frames",
+    )
+
+    frames, _ = video_io.load_bytes(b"video").media
+
+    assert isinstance(frames, CudaIpcTensor)
+    assert frames.shape == (2, 2, 2, 3)
+    assert budget.used == 2 * 4 * 4 * 3
 
 
 def _write_opencv_test_video(tmp_path: Path, side: int, num_frames: int) -> bytes:

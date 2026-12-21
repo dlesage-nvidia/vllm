@@ -1343,6 +1343,58 @@ def test_pynvvideocodec_chunked_decode_preserves_frame_order():
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_pynvvideocodec_cuda_resize_matches_pinned_host_resize():
+    nvc = pytest.importorskip("PyNvVideoCodec")
+    pytest.importorskip("cvcuda")
+
+    from vllm.transformers_utils.processors.nano_nemotron_vl import (
+        cvcuda_bicubic_resize,
+    )
+
+    decoder = PyNvVideoCodecVideoBackendMixin
+    frame_count = PYNVVIDEOCODEC_DECODE_BATCH_SIZE + 1
+    video = create_long_gop_video(num_frames=frame_count, width=96, height=64)
+    target_size = (32, 48)
+    device = torch.device("cuda", 0)
+    output: torch.Tensor | None = None
+
+    def resize_batch(frames: torch.Tensor, start: int) -> None:
+        nonlocal output
+        if output is None:
+            output = torch.empty(
+                (frame_count, 3, *target_size), device=device, dtype=torch.uint8
+            )
+        cvcuda_bicubic_resize(
+            frames, target_size, device, out=output[start : start + len(frames)]
+        )
+
+    with _fresh_decoder_pool():
+        loader = VIDEO_LOADER_REGISTRY.load(PYNVVIDEOCODEC_VIDEO_BACKEND)
+        decoder._configure_decoder_slots(1)
+        plan = decoder._plan_decode(
+            loader, video, nvc, VideoTargetMetadata(-1, -1, 300), 96, 64
+        )
+        decoded_count = decoder._decode_batches(
+            video,
+            plan.frame_indices,
+            nvc,
+            plan.decoder_max_width,
+            plan.decoder_max_height,
+            resize_batch,
+        )
+        host, metadata = loader.load_bytes(
+            video, num_frames=-1, hw_decoders=1, max_width=96, max_height=64
+        )
+
+    assert (plan.width, plan.height) == (96, 64)
+    assert decoded_count == frame_count
+    assert plan.frame_indices == metadata["frames_indices"]
+    expected = cvcuda_bicubic_resize(torch.from_numpy(host), target_size, device)
+    assert output is not None
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_pynvvideocodec_reconfigures_retained_decoder_from_bytes():
     """A retained decoder decodes the next in-memory video without a rebuild."""
     with _fresh_decoder_pool() as pool:

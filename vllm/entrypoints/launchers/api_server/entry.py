@@ -54,6 +54,11 @@ async def build_async_engine_client(
 
     propagate_flash_late_interaction(args, engine_args)
     if client_config:
+        shared_image_decoder = client_config.pop("shared_image_decoder", None)
+        if shared_image_decoder is not None:
+            from vllm.multimodal.media.image import set_shared_nvimagecodec_endpoint
+
+            set_shared_nvimagecodec_endpoint(shared_image_decoder)
         engine_args._api_process_count = client_config.get("client_count", 1)
         engine_args._api_process_rank = client_config.get("client_index", 0)
 
@@ -89,6 +94,10 @@ async def build_async_engine_client_from_engine_args(
     client_config = dict(client_config) if client_config else {}
     client_count = client_config.pop("client_count", 1)
     client_index = client_config.pop("client_index", 0)
+    if ipc_dir := client_config.pop("frontend_cuda_ipc_dir", None):
+        from vllm.multimodal.cuda_ipc import configure_serving_cuda_ipc
+
+        configure_serving_cuda_ipc(vllm_config, ipc_dir)
 
     try:
         async_llm = AsyncLLM.from_vllm_config(
@@ -106,7 +115,19 @@ async def build_async_engine_client_from_engine_args(
         assert async_llm is not None
         await async_llm.reset_mm_cache()
 
-        yield async_llm
+        mm_config = vllm_config.model_config.multimodal_config
+        if ipc_dir and mm_config and not mm_config.use_gpu_image_backend():
+            from vllm.multimodal.video_decoders.pynvvideocodec import (
+                frontend_pynv_cuda_ipc,
+            )
+
+            mm_processor = async_llm.renderer.mm_processor
+            assert mm_processor is not None
+            processor = mm_processor.info.get_hf_processor()
+            with frontend_pynv_cuda_ipc(ipc_dir, processor.get_video_frame_size):
+                yield async_llm
+        else:
+            yield async_llm
     finally:
         if async_llm:
             async_llm.shutdown(timeout=vllm_config.shutdown_timeout)
