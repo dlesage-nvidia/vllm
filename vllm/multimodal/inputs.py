@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
 from itertools import accumulate
+from math import prod
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -215,6 +216,28 @@ class PlaceholderRange:
             return self.is_embed is None
 
         return nested_tensors_equal(self.is_embed, other.is_embed)
+
+
+@dataclass(frozen=True, slots=True)
+class CudaIpcTensor:
+    """An unclaimed, same-host uint8 tensor offered by a frontend producer."""
+
+    producer_id: bytes
+    ticket: bytes
+    shape: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            len(self.producer_id) != 16
+            or len(self.ticket) != 16
+            or not 1 <= len(self.shape) <= 4
+            or any(size <= 0 for size in self.shape)
+        ):
+            raise ValueError("Invalid frontend CUDA IPC reference")
+
+    @property
+    def nbytes(self) -> int:
+        return prod(self.shape)
 
 
 NestedTensors: TypeAlias = Union[

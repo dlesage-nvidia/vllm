@@ -828,6 +828,21 @@ def test_nemotron_device_resize_rounds_fp32_resize_once(
     assert (diff > 0).float().mean() < 1e-3
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CV-CUDA needs CUDA")
+@pytest.mark.parametrize("size", [(24, 32), (36, 20)])
+def test_cvcuda_bicubic_resize_writes_into_owned_frame_slice(size):
+    pytest.importorskip("cvcuda")
+    frames = torch.arange(2 * 24 * 32 * 3, device=_DEVICE, dtype=torch.uint8).view(
+        2, 24, 32, 3
+    )
+    expected = cvcuda_bicubic_resize(frames, size, _DEVICE)
+    destination = torch.zeros((4, 3, *size), dtype=torch.uint8, device=_DEVICE)
+    result = cvcuda_bicubic_resize(frames, size, _DEVICE, out=destination[1:3])
+    assert result.data_ptr() == destination[1].data_ptr()
+    torch.testing.assert_close(destination[1:3], expected, rtol=0, atol=0)
+    assert not torch.any(destination[[0, 3]])
+
+
 def _non_torch_device_bytes() -> int:
     torch.accelerator.synchronize()
     free, total = torch.accelerator.get_memory_info()

@@ -481,6 +481,8 @@ class MultiModalConfig:
     - "direct_rpc": Use msgspec serialization via RPC
     - "torch_shm": Use torch.multiprocessing shared memory for zero-copy IPC
     Defaults to "direct_rpc". """
+    frontend_cuda_ipc_dir: str | None = None
+    """Private rendezvous directory set by the local serving launcher."""
     allow_missing_mm_embeddings: bool = False
     """Whether a pre-computed-embedding input may omit the `*_embeds` tensor.
 
@@ -593,6 +595,23 @@ class MultiModalConfig:
                 raise FileNotFoundError(
                     f"Parent directory for FP8 scale save path not found: {save_parent}"
                 )
+
+        if self.use_gpu_image_backend():
+            from vllm.multimodal.image_decoders.nvimagecodec import (
+                ensure_nvimagecodec_available,
+                get_nvimagecodec_batch_cap,
+                get_nvimagecodec_workspace_bytes,
+            )
+
+            if "ownership" in self.media_io_kwargs.get("image", {}):
+                raise ValueError("Image decoder ownership is not configurable")
+            get_nvimagecodec_batch_cap(
+                batch_cap=self.media_io_kwargs.get("image", {}).get("batch_cap")
+            )
+            get_nvimagecodec_workspace_bytes(
+                self.media_io_kwargs.get("image", {}).get("workspace_reservation_mib")
+            )
+            ensure_nvimagecodec_available()
         return self
 
     @staticmethod
@@ -734,6 +753,7 @@ class MultiModalConfig:
             "video_pruning_rate",
             "video_pruning_method",
             "mm_tensor_ipc",
+            "frontend_cuda_ipc_dir",
             "allow_missing_mm_embeddings",
             "mm_ipc_gpu_memory_gb",
         }
@@ -799,7 +819,28 @@ class MultiModalConfig:
                         "uses the model's processor config).",
                         key,
                     )
+
+        if self.use_gpu_image_backend():
+            self._validate_nvimagecodec_processor_kwargs(merged)
         return merged
+
+    @staticmethod
+    def _validate_nvimagecodec_processor_kwargs(
+        kwargs: Mapping[str, object],
+    ) -> None:
+        for scope in (
+            kwargs.get("images_kwargs"),
+            kwargs.get("common_kwargs"),
+            kwargs,
+        ):
+            if (
+                isinstance(scope, Mapping)
+                and "input_data_format" in scope
+                and scope["input_data_format"] != "channels_first"
+            ):
+                raise ValueError(
+                    "nvImageCodec requires input_data_format='channels_first'."
+                )
 
     def use_gpu_video_backend(self) -> bool:
         """Return whether the configured video loader or codec uses the GPU."""
@@ -814,6 +855,11 @@ class MultiModalConfig:
             codec_backend is not None
             and VIDEO_LOADER_REGISTRY.backend_requires_gpu(codec_backend)
         )
+
+    def use_gpu_image_backend(self) -> bool:
+        """Return whether nvImageCodec is enabled for image inputs."""
+        backend = self.media_io_kwargs.get("image", {}).get("backend")
+        return backend == "nvimagecodec"
 
     def is_multimodal_pruning_enabled(self):
         return self.get_video_pruning_spec() is not None

@@ -29,6 +29,8 @@ _BACKEND_OPTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_width": None,
         "max_height": None,
         "keyframe_sampling": None,
+        "parallel_decode": False,
+        "decode_submission_slots": None,
     },
     "deepstream": {
         "pool_size": None,

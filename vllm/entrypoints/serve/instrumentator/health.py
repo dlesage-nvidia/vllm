@@ -9,6 +9,8 @@ from fastapi.responses import JSONResponse, Response
 
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.launchers.launcher import terminate_if_errored
+from vllm.multimodal.media.image import is_nvimagecodec_decode_service_healthy
+from vllm.multimodal.video_decoders.pynvvideocodec import is_pynv_cuda_ipc_healthy
 from vllm.v1.engine.exceptions import EngineDeadError, EngineUnhealthyError
 
 router = APIRouter()
@@ -21,6 +23,8 @@ def engine_client(request: Request) -> EngineClient:
 @router.get("/health", response_class=Response)
 async def health(raw_request: Request) -> Response:
     """Health check."""
+    if not is_nvimagecodec_decode_service_healthy() or not is_pynv_cuda_ipc_healthy():
+        return Response(status_code=503)
     client = engine_client(raw_request)
     if client is None:
         # Render-only servers have no engine; they are always healthy.

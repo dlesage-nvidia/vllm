@@ -8,6 +8,8 @@ import sys
 import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from queue import Queue
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -39,7 +41,13 @@ from vllm.multimodal.video import (
 )
 from vllm.multimodal.video_decoders import decode_video, resolve_video_backend_kwargs
 from vllm.multimodal.video_decoders import opencv as opencv_decoders
+from vllm.multimodal.video_decoders import pynvvideocodec as pynvvideocodec_decoders
 from vllm.multimodal.video_decoders.opencv import OpenCVVideoBackendMixin
+from vllm.multimodal.video_decoders.partition_scheduler import DecodePartitionScheduler
+from vllm.multimodal.video_decoders.partitions import (
+    DecodePartition,
+    plan_decode_partitions,
+)
 from vllm.multimodal.video_decoders.pynvvideocodec import (
     PYNVVIDEOCODEC_DECODE_BATCH_SIZE,
     PYNVVIDEOCODEC_DECODER_CACHE_SIZE,
@@ -50,6 +58,7 @@ from vllm.multimodal.video_decoders.pynvvideocodec import (
     _pynv_decoder_pool,
     _sample_nearest_keyframes,
 )
+from vllm.multimodal.video_decoders.submission import serve_video_submissions
 from vllm.platforms import current_platform
 from vllm.transformers_utils.processor import get_video_processor_cls_name_from_config
 
@@ -62,6 +71,152 @@ from .utils import (
 )
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_decode_partitions_balance_decode_work_without_changing_samples():
+    keyframes = [0, 100, 200, 300]
+    samples = [99, 199, 200, 201, 300, 301]
+    balanced = plan_decode_partitions(samples, keyframes, 400, 3)
+    assert balanced == ((0, 1), (1, 2), (2, 6))
+    assert [
+        frame for start, stop in balanced for frame in samples[start:stop]
+    ] == samples
+
+
+@pytest.mark.parametrize("keyframes", [[], [0], [20, 40], [0, 40, 20], [0, 100]])
+def test_decode_partitions_use_one_chunk_without_usable_index(keyframes):
+    assert plan_decode_partitions([5, 21, 42], keyframes, 100, 4) == ((0, 3),)
+
+
+def test_decode_partitions_do_not_split_samples_in_one_gop():
+    assert plan_decode_partitions([21, 25], [0, 20, 40], 100, 8) == ((0, 2),)
+
+
+def test_decode_partitions_keep_duplicate_indices_on_serial_path():
+    assert plan_decode_partitions([5, 5, 21, 42], [0, 20, 40], 60, 4) == ((0, 4),)
+
+
+def test_pynvvideocodec_fanout_uses_physical_engine_count(monkeypatch):
+    seen_devices = []
+
+    def get_caps(device):
+        seen_devices.append(device)
+        return {"num_decoder_engines": 10}
+
+    monkeypatch.setitem(
+        sys.modules, "PyNvVideoCodec", SimpleNamespace(GetDecoderCaps=get_caps)
+    )
+    monkeypatch.setattr(
+        pynvvideocodec_decoders, "_frontend_ipc", (None, None, "socket")
+    )
+    monkeypatch.setattr(
+        PyNvVideoCodecVideoBackendMixin,
+        "decode_for_frontend_ipc",
+        classmethod(lambda cls, *args, **kwargs: kwargs),
+    )
+    pynvvideocodec_decoders.nvdec_engine_count.cache_clear()
+    try:
+        with _fresh_decoder_pool() as pool:
+            kwargs = pynvvideocodec_decoders.decode_pynvvideocodec(
+                None,
+                b"video",
+                None,
+                {},
+                hw_decoders=4,
+                parallel_decode=True,
+                decode_submission_slots=12,
+            )
+            assert pool.max_slots == 4
+        assert kwargs["max_decode_partitions"] == 10
+        assert kwargs["arrival_ns"] > 0
+        assert seen_devices == [0]
+        assert plan_decode_partitions([5, 25, 45], [0, 20, 40], 60, 10) == (
+            (0, 1),
+            (1, 2),
+            (2, 3),
+        )
+    finally:
+        pynvvideocodec_decoders.nvdec_engine_count.cache_clear()
+
+
+def test_parallel_decode_prioritizes_oldest_frontend_arrival():
+    scheduler = DecodePartitionScheduler(2)
+    entered = Queue()
+    parts = tuple(DecodePartition(offset, offset + 1) for offset in range(4))
+    gates = {
+        (video, part.start): threading.Event()
+        for video in ("older", "newer")
+        for part in parts
+    }
+
+    def decode(video, part):
+        key = (video, part.start)
+        entered.put(key)
+        assert gates[key].wait(timeout=5)
+        return True
+
+    release = threading.Event()
+    running = scheduler.submit(
+        parts[:2], lambda part: release.wait(timeout=5), arrival_ns=1
+    )
+    newer = scheduler.submit(
+        parts[:1], lambda part: decode("newer", part), arrival_ns=3
+    )
+    older = scheduler.submit(parts, lambda part: decode("older", part), arrival_ns=2)
+    try:
+        release.set()
+        assert {entered.get(timeout=5), entered.get(timeout=5)} == {
+            ("older", 0),
+            ("older", 1),
+        }
+        gates["older", 0].set()
+        assert entered.get(timeout=5) == ("older", 2)
+        gates["older", 2].set()
+        assert entered.get(timeout=5) == ("older", 3)
+        gates["older", 3].set()
+        assert entered.get(timeout=5) == ("newer", 0)
+    finally:
+        release.set()
+        for gate in gates.values():
+            gate.set()
+        assert running.result(timeout=5)
+        assert older.result(timeout=5)
+        assert newer.result(timeout=5)
+        scheduler.close()
+
+
+@pytest.mark.parametrize("throws", [False, True])
+def test_parallel_decode_drains_in_flight_chunks_before_returning_failure(throws):
+    scheduler = DecodePartitionScheduler(2)
+    release_failure = threading.Event()
+    release_sibling = threading.Event()
+    parts = tuple(DecodePartition(offset, offset + 1) for offset in range(3))
+
+    def decode(part):
+        if part.start == 0:
+            assert release_failure.wait(timeout=5)
+            if throws:
+                raise ValueError("test decode failure")
+            return False
+        assert part.start == 1
+        assert release_sibling.wait(timeout=5)
+        return True
+
+    failed = scheduler.submit(parts, decode, arrival_ns=1)
+    other = scheduler.submit(parts[:1], lambda part: True, arrival_ns=2)
+    try:
+        release_failure.set()
+        assert other.result(timeout=5)
+        assert not failed.done()
+    finally:
+        release_sibling.set()
+        if throws:
+            with pytest.raises(ValueError, match="test decode failure"):
+                failed.result(timeout=5)
+        else:
+            assert failed.result(timeout=5) is False
+        scheduler.close()
+
 
 ASSETS_DIR = Path(__file__).parent / "assets"
 assert ASSETS_DIR.exists()
@@ -79,13 +234,18 @@ def _fresh_decoder_pool():
     old_active = pool.active
     old_cond = pool.cond
     old_max = pool.max_slots
+    old_scheduler = pool._scheduler
     pool.slots = []
     pool.active = 0
     pool.cond = threading.Condition()
     pool.max_slots = None
+    pool._scheduler = None
     try:
         yield pool
     finally:
+        if pool._scheduler is not None:
+            pool._scheduler.close()
+        pool._scheduler = old_scheduler
         pool.slots = old_slots
         pool.active = old_active
         pool.cond = old_cond
@@ -220,6 +380,8 @@ def test_decode_video_imports_only_selected_backend(
                 "max_width": 3840,
                 "max_height": 2160,
                 "keyframe_sampling": "nearest",
+                "parallel_decode": False,
+                "decode_submission_slots": None,
             },
         ),
     ],
@@ -1340,6 +1502,113 @@ def test_pynvvideocodec_chunked_decode_preserves_frame_order():
     assert metadata["frames_indices"] == list(range(65))
     mean_green = frames[..., 1].reshape(65, -1).mean(axis=1)
     np.testing.assert_allclose(mean_green, np.arange(65), atol=5)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_pynvvideocodec_cuda_resize_matches_pinned_host_resize():
+    nvc = pytest.importorskip("PyNvVideoCodec")
+    pytest.importorskip("cvcuda")
+
+    from vllm.transformers_utils.processors.nano_nemotron_vl import (
+        cvcuda_bicubic_resize,
+    )
+
+    decoder = PyNvVideoCodecVideoBackendMixin
+    frame_count = PYNVVIDEOCODEC_DECODE_BATCH_SIZE + 1
+    video = create_long_gop_video(num_frames=frame_count, width=96, height=64)
+    target_size = (32, 48)
+    device = torch.device("cuda", 0)
+    output: torch.Tensor | None = None
+
+    def resize_batch(frames: torch.Tensor, start: int) -> None:
+        nonlocal output
+        if output is None:
+            output = torch.empty(
+                (frame_count, 3, *target_size), device=device, dtype=torch.uint8
+            )
+        cvcuda_bicubic_resize(
+            frames, target_size, device, out=output[start : start + len(frames)]
+        )
+
+    with _fresh_decoder_pool():
+        loader = VIDEO_LOADER_REGISTRY.load(PYNVVIDEOCODEC_VIDEO_BACKEND)
+        decoder._configure_decoder_slots(1)
+        plan = decoder._plan_decode(
+            loader, video, nvc, VideoTargetMetadata(-1, -1, 300), 96, 64
+        )
+        decoded_count = decoder._decode_batches(
+            video,
+            plan.frame_indices,
+            nvc,
+            plan.decoder_max_width,
+            plan.decoder_max_height,
+            resize_batch,
+        )
+        host, metadata = loader.load_bytes(
+            video, num_frames=-1, hw_decoders=1, max_width=96, max_height=64
+        )
+
+    assert (plan.width, plan.height) == (96, 64)
+    assert decoded_count == frame_count
+    assert plan.frame_indices == metadata["frames_indices"]
+    expected = cvcuda_bicubic_resize(torch.from_numpy(host), target_size, device)
+    assert output is not None
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_pynvvideocodec_parallel_resize_matches_serial(tmp_path, monkeypatch):
+    pytest.importorskip("PyNvVideoCodec")
+    pytest.importorskip("cvcuda")
+
+    from vllm.multimodal.gpu_ipc_memory import MultiModalGPUMemoryPool
+
+    class TestProducer:
+        pool = MultiModalGPUMemoryPool(16 << 20)
+
+        def reserve(self, nbytes, *, timeout):
+            return self.pool.acquire(nbytes, timeout=timeout)
+
+        def publish(self, pixels, lease):
+            assert lease.nbytes >= pixels.untyped_storage().nbytes()
+            lease.release()
+            return pixels
+
+    observed = []
+    submit = DecodePartitionScheduler.submit
+
+    def record_partitions(self, partitions, decode, *, arrival_ns):
+        observed.extend(partitions)
+        return submit(self, partitions, decode, arrival_ns=arrival_ns)
+
+    monkeypatch.setattr(DecodePartitionScheduler, "submit", record_partitions)
+    decoder = PyNvVideoCodecVideoBackendMixin
+    video = create_long_gop_video(num_frames=48, width=96, height=64, gop_size=16)
+    loader = VIDEO_LOADER_REGISTRY.load(PYNVVIDEOCODEC_VIDEO_BACKEND)
+    path = str(tmp_path / "submit")
+    with _fresh_decoder_pool(), serve_video_submissions(path, slots=2, local_slots=2):
+        decoder._configure_decoder_slots(2)
+        args = (
+            loader,
+            video,
+            VideoTargetMetadata(-1, -1, 300),
+            96,
+            64,
+            TestProducer(),
+            lambda height, width: (32, 48),
+            path,
+        )
+        serial, *serial_metadata = decoder.decode_for_frontend_ipc(*args)
+        parallel, *parallel_metadata = decoder.decode_for_frontend_ipc(
+            *args,
+            max_decode_partitions=2,
+            arrival_ns=1,
+        )
+    first, second = observed
+    assert first.start == 0 and second.stop == 48
+    assert first.stop == second.start and first.stop in (16, 32)
+    assert parallel_metadata == serial_metadata
+    torch.testing.assert_close(parallel, serial, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")

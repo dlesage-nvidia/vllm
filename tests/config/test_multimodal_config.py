@@ -8,13 +8,17 @@ import pytest
 import torch
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from tests.models.utils import build_model_context
+from vllm.config.device import DeviceConfig
 from vllm.config.ec_transfer import ECRole, ECTransferConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.model import ModelConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import hash_config
 from vllm.config.vllm import VllmConfig
+from vllm.platforms import current_platform
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
@@ -89,6 +93,52 @@ def test_use_gpu_video_backend_from_media_io_kwargs(backend_arg: str):
     )
 
     assert config.use_gpu_video_backend()
+
+
+def test_nvimagecodec_backend_checks_package_availability():
+    with patch(
+        "vllm.multimodal.image_decoders.nvimagecodec.ensure_nvimagecodec_available",
+    ) as check:
+        MultiModalConfig(media_io_kwargs={"image": {"backend": "nvimagecodec"}})
+    check.assert_called_once_with()
+    assert not MultiModalConfig(
+        media_io_kwargs={"image": {"backend": "custom"}}
+    ).use_gpu_image_backend()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("reservation", [0, -1, True, 1.5, "640"])
+def test_nvimagecodec_rejects_invalid_workspace_reservation(reservation):
+    with (
+        patch(
+            "vllm.multimodal.image_decoders.nvimagecodec.ensure_nvimagecodec_available"
+        ),
+        pytest.raises(ValueError, match="positive integer"),
+    ):
+        MultiModalConfig(
+            media_io_kwargs={
+                "image": {
+                    "backend": "nvimagecodec",
+                    "workspace_reservation_mib": reservation,
+                }
+            }
+        )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("batch_cap", [0, -1, True, 1.5, "1", 21])
+def test_nvimagecodec_rejects_invalid_batch_cap(batch_cap):
+    with (
+        patch(
+            "vllm.multimodal.image_decoders.nvimagecodec.ensure_nvimagecodec_available"
+        ),
+        pytest.raises(ValueError, match="batch_cap"),
+    ):
+        MultiModalConfig(
+            media_io_kwargs={
+                "image": {"backend": "nvimagecodec", "batch_cap": batch_cap}
+            }
+        )
 
 
 def test_mm_encoder_fp8_scale_path_requires_fp8():
@@ -840,3 +890,161 @@ def test_video_pruning_requires_model_support():
         "Qwen/Qwen2.5-VL-3B-Instruct", video_pruning_rate=0.5
     ).multimodal_config
     assert mm_config is not None and mm_config.is_multimodal_pruning_enabled()
+
+
+def _nvimagecodec_config(image_count: int = 1) -> MultiModalConfig:
+    with patch(
+        "vllm.multimodal.image_decoders.nvimagecodec.ensure_nvimagecodec_available"
+    ):
+        return MultiModalConfig(
+            limit_per_prompt={"image": image_count, "video": 0},  # type: ignore[dict-item]
+            media_io_kwargs={"image": {"backend": "nvimagecodec"}},
+        )
+
+
+@pytest.mark.parametrize(
+    ("is_cuda", "model_type", "use_ray", "ray_dp", "rust_frontend", "error"),
+    [
+        (False, "qwen3_vl", False, False, False, "requires an NVIDIA CUDA"),
+        (True, "gemma3", False, False, False, "supports only Qwen3-VL"),
+        (True, "qwen3_vl", True, False, False, "does not support the Ray"),
+        (True, "qwen3_vl", False, True, False, "does not support the Ray"),
+        (True, "qwen3_vl", False, False, True, "does not support the Rust"),
+    ],
+)
+def test_nvimagecodec_requires_accounted_python_frontend(
+    monkeypatch, is_cuda, model_type, use_ray, ray_dp, rust_frontend, error
+):
+    model_config = MagicMock()
+    model_config.runner_type = "generate"
+    model_config.hf_config.model_type = model_type
+    model_config.multimodal_config = _nvimagecodec_config()
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.model_config = model_config
+    vllm_config.parallel_config.use_ray = use_ray
+    vllm_config.parallel_config.data_parallel_backend = "ray" if ray_dp else "mp"
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(envs, "VLLM_USE_RUST_FRONTEND", rust_frontend)
+
+    with pytest.raises(ValueError, match=error):
+        VllmConfig._validate_nvimagecodec_frontend(vllm_config)
+
+
+def test_nvimagecodec_requires_one_image_and_channels_first(monkeypatch):
+    model_config = MagicMock()
+    model_config.runner_type = "generate"
+    model_config.hf_config.model_type = "qwen3_vl"
+    model_config.multimodal_config = _nvimagecodec_config(image_count=2)
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.model_config = model_config
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+
+    with pytest.raises(ValueError, match="limit-mm-per-prompt"):
+        VllmConfig._validate_nvimagecodec_frontend(vllm_config)
+    mm_config = _nvimagecodec_config()
+    with pytest.raises(ValueError, match="channels_first"):
+        mm_config.merge_mm_processor_kwargs(
+            {"images_kwargs": {"input_data_format": "channels_last"}}
+        )
+
+
+@pytest.mark.parametrize("runner", ["pooling", "auto"])
+def test_nvimagecodec_rejects_resolved_pooling_runner(runner):
+    with patch(
+        "vllm.multimodal.image_decoders.nvimagecodec.ensure_nvimagecodec_available"
+    ):
+        model_config = ModelConfig(
+            "Qwen/Qwen3-VL-4B-Instruct",
+            runner=runner,
+            convert="embed",
+            seed=0,
+            limit_mm_per_prompt={"image": 1, "video": 0},
+            media_io_kwargs={"image": {"backend": "nvimagecodec"}},
+        )
+    config = VllmConfig(
+        model_config=model_config,
+        device_config=DeviceConfig(device="cpu"),
+    )
+
+    with pytest.raises(ValueError, match="requires the generation runner"):
+        config._validate_nvimagecodec_frontend()
+
+
+@pytest.mark.parametrize(
+    ("model_id", "model_type", "supported"),
+    [
+        ("Qwen/Qwen3-VL-4B-Instruct", "qwen3_vl", True),
+        ("Qwen/Qwen3.5-27B", "qwen3_5", True),
+        ("Qwen/Qwen3.5-35B-A3B", "qwen3_5_moe", True),
+        (
+            "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16",
+            "NemotronH_Nano_Omni_Reasoning_V3",
+            True,
+        ),
+        (
+            "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+            "nemotron_h_omni",
+            True,
+        ),
+        ("nvidia/Cosmos3-Nano", "cosmos3_omni", True),
+        ("nvidia/Cosmos3-Super", "cosmos3_omni", True),
+        ("nvidia/Cosmos3-Edge", "cosmos3_edge", True),
+        ("Qwen/Qwen2.5-VL-3B-Instruct", "qwen2_5_vl", False),
+    ],
+)
+def test_nvimagecodec_model_allowlist(monkeypatch, model_id, model_type, supported):
+    with patch(
+        "vllm.multimodal.image_decoders.nvimagecodec.ensure_nvimagecodec_available"
+    ):
+        model_config = ModelConfig(
+            model_id,
+            runner="generate",
+            trust_remote_code=True,
+            dtype="bfloat16",
+            seed=0,
+            limit_mm_per_prompt={"image": 1, "video": 0},
+            media_io_kwargs={"image": {"backend": "nvimagecodec"}},
+        )
+    config = VllmConfig(
+        model_config=model_config,
+        device_config=DeviceConfig(device="cpu"),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    if supported:
+        config._validate_nvimagecodec_frontend()
+    else:
+        with pytest.raises(ValueError, match="supports only"):
+            config._validate_nvimagecodec_frontend()
+    assert config.model_config.hf_config.model_type == model_type
+    assert config.model_config.multimodal_config is not None
+    assert config.model_config.multimodal_config.use_gpu_image_backend()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("batch_cap", [1, 20])
+def test_nvimagecodec_batch_cap_respects_actual_api_topology(monkeypatch, batch_cap):
+    with patch(
+        "vllm.multimodal.image_decoders.nvimagecodec.ensure_nvimagecodec_available"
+    ):
+        model_config = ModelConfig(
+            "Qwen/Qwen3-VL-2B-Instruct-FP8",
+            runner="generate",
+            dtype="bfloat16",
+            seed=0,
+            limit_mm_per_prompt={"image": 1, "video": 0},
+            media_io_kwargs={
+                "image": {"backend": "nvimagecodec", "batch_cap": batch_cap}
+            },
+        )
+    config = VllmConfig(
+        model_config=model_config,
+        parallel_config=ParallelConfig(_api_process_count=4),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    config._validate_nvimagecodec_frontend()
+    assert config.model_config.multimodal_config is not None
+    assert (
+        config.model_config.multimodal_config.media_io_kwargs["image"]["batch_cap"]
+        == batch_cap
+    )

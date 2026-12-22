@@ -27,6 +27,7 @@ ARG CUDA_VERSION=13.2.1
 ARG PYTHON_VERSION=3.14
 ARG UBUNTU_VERSION=24.04
 ARG INSTALL_RUBIN_PRERELEASE=false
+ARG NVIMAGECODEC_VERSION=0.9.0.20
 # DeepEPv2 requires NCCL >= 2.30.4 (GIN backend).
 # This version is used for CUDA 12+ builds to keep the DeepEP build and
 # runtime NCCL versions compatible.
@@ -670,6 +671,7 @@ ARG INSTALL_RUBIN_PRERELEASE
 ARG TARGETPLATFORM
 ARG max_jobs=2
 ARG CUDA_VERSION
+ARG NVIMAGECODEC_VERSION
 ARG PYTHON_VERSION
 ARG NCCL_VERSION
 ARG CUBLAS_VERSION
@@ -976,6 +978,17 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # Until then, add /usr/local/nvidia/lib64 before the image cuda path (already on
 # LD_LIBRARY_PATH via CUDA_HOME above) to allow override.
 ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:${LD_LIBRARY_PATH}
+
+# Install the optional image backend in both serving and CUDA test images.
+RUN --mount=type=cache,target=/opt/uv/cache \
+    CUDA_MAJOR="${CUDA_VERSION%%.*}"; \
+    if { [ "${TARGETPLATFORM}" = "linux/amd64" ] \
+        || [ "${TARGETPLATFORM}" = "linux/arm64" ]; } \
+        && { [ "${CUDA_MAJOR}" = "12" ] \
+        || [ "${CUDA_MAJOR}" = "13" ]; }; then \
+        uv pip install --system \
+            "nvidia-nvimgcodec-cu${CUDA_MAJOR}[nvjpeg]==${NVIMAGECODEC_VERSION}"; \
+    fi
 
 # ============================================================
 # VLLM INSTALLATION (depends on build stage)

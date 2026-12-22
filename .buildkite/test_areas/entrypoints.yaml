@@ -303,9 +303,11 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/multimodal
+  - tests/multimodal/test_image_decoder_cuda.py
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/e2e/multimodal
+  - pytest -v -s tests/multimodal/test_image_decoder_cuda.py
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (Multimodal)"

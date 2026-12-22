@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import UserDict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import numpy as np
@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from vllm.multimodal.inputs import (
+    CudaIpcTensor,
     MultiModalBatchedField,
     MultiModalFieldElem,
     MultiModalFlatField,
@@ -100,6 +101,26 @@ def test_encode_decode(monkeypatch: pytest.MonkeyPatch):
 
 class MyRequest(msgspec.Struct):
     mm: list[MultiModalKwargsItems] | None
+
+
+def test_frontend_cuda_reference_is_relayed_only_on_local_engine_transport():
+    ref = CudaIpcTensor(bytes(16), bytes([1]) * 16, (32, 768))
+    item = MultiModalKwargsItem(
+        {
+            "pixels": MultiModalFieldElem(
+                cast(NestedTensors, ref), MultiModalBatchedField()
+            )
+        }
+    )
+    request = MyRequest([MultiModalKwargsItems({"image": [item]})])
+    with pytest.raises(ValueError, match="requires the local engine transport"):
+        MsgpackEncoder().encode(request)
+    wire = MsgpackEncoder(allow_cuda_ipc_refs=True).encode(request)
+    assert len(wire) == 1
+    with pytest.raises(ValueError, match="requires the local engine transport"):
+        MsgpackDecoder(MyRequest).decode(wire)
+    (decoded,) = MsgpackDecoder(MyRequest, allow_cuda_ipc_refs=True).decode(wire).mm
+    assert decoded.get_data()["pixels"] == [ref]
 
 
 def test_multimodal_kwargs():
