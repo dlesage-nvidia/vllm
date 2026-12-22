@@ -4,6 +4,7 @@ import io
 import os
 import sys
 import tracemalloc
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -24,6 +25,7 @@ from vllm.assets.video import (
 )
 from vllm.multimodal.inputs import CudaIpcTensor
 from vllm.multimodal.media import ImageMediaIO, VideoMediaIO
+from vllm.multimodal.media import video as video_media
 from vllm.multimodal.media.base import MediaDecodedBudget
 from vllm.multimodal.video import (
     PYNVVIDEOCODEC_VIDEO_BACKEND,
@@ -372,6 +374,41 @@ def test_video_media_io_backend_kwarg_override(monkeypatch: pytest.MonkeyPatch):
         frames_override, metadata_override = videoio_override.load_bytes(b"test")
         np.testing.assert_array_equal(frames_override, FAKE_OUTPUT_2)
         assert metadata_override["video_backend"] == "test_video_backend_override_2"
+
+
+@pytest.mark.parametrize(
+    ("loader", "codec", "certified_payload", "consults_registry"),
+    [
+        ("opencv", "pynvvideocodec", b"snapshot", True),
+        ("nemotron_vl", "pynvvideocodec", b"snapshot", True),
+        ("pynvvideocodec", None, b"snapshot", True),
+        ("opencv", "pynvvideocodec", None, True),
+        ("opencv", None, b"snapshot", False),
+        ("opencv", "torchcodec", b"snapshot", False),
+        ("molmo2", "pynvvideocodec", b"snapshot", False),
+    ],
+)
+def test_certified_video_file_routes_by_decoder(
+    monkeypatch, tmp_path, loader, codec, certified_payload, consults_registry
+):
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"original")
+    lookups = []
+
+    def read_snapshot(filepath):
+        lookups.append(filepath)
+        return nullcontext(certified_payload)
+
+    monkeypatch.setattr(
+        video_media, "certified_videos", SimpleNamespace(read=read_snapshot)
+    )
+    kwargs = {} if codec is None else {"backend": codec}
+    video_io = VideoMediaIO(ImageMediaIO(), video_backend=loader, **kwargs)
+    monkeypatch.setattr(video_io, "load_bytes", lambda data: data)
+
+    expected = certified_payload if consults_registry else None
+    assert video_io.load_file(path) == (expected or b"original")
+    assert lookups == ([path] if consults_registry else [])
 
 
 def test_video_media_io_backend_kwarg_not_passed_to_loader(

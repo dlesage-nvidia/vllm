@@ -21,12 +21,19 @@ from vllm.utils.sparse_utils import (
     safe_to_dense,
 )
 
-from ..video import VIDEO_LOADER_REGISTRY, DecodedFrames
+from ..video import (
+    PYNVVIDEOCODEC_VIDEO_BACKEND,
+    VIDEO_LOADER_REGISTRY,
+    DecodedFrames,
+    PyNvVideoCodecVideoBackend,
+    VideoBackend,
+)
 from ..video_decoders import (
     SampledFramesCharge,
     charging_sampled_frames,
     incompatible_backend_options,
 )
+from ..video_decoders.hevc_trail_n import certified_videos
 from .base import MediaIO, MediaWithBytes
 from .image import MAGIC_NUMPY_PREFIX, ImageMediaIO
 
@@ -268,6 +275,16 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     def load_file(
         self, filepath: Path
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        if certified_videos is not None and (
+            isinstance(self.video_loader, PyNvVideoCodecVideoBackend)
+            or (
+                isinstance(self.video_loader, VideoBackend)
+                and self.kwargs.get("backend") == PYNVVIDEOCODEC_VIDEO_BACKEND
+            )
+        ):
+            with certified_videos.read(filepath) as certified:
+                if certified is not None:
+                    return self.load_bytes(certified)
         with filepath.open("rb") as f:
             data = f.read()
 

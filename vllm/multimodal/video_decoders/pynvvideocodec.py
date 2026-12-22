@@ -25,6 +25,7 @@ from .base import (
     charge_sampled_frames,
     check_frame_pixel_limit,
 )
+from .hevc_trail_n import certified_videos
 from .partition_scheduler import DecodePartitionScheduler
 from .partitions import DecodePartition, plan_decode_partitions
 from .submission import SUBMISSION_SOCKET, serve_video_submissions, video_submission
@@ -351,7 +352,7 @@ class PyNvVideoCodecDecoderSlot:
     def __init__(self, stream) -> None:
         self.stream = stream
         self.decoder = None
-        self.source: bytes | None = None
+        self.source: bytes | str | None = None
         self.max_width = 0
         self.max_height = 0
 
@@ -384,7 +385,7 @@ class PyNvVideoCodecDecoderSlot:
 
     def _construct(
         self,
-        source: bytes,
+        source: bytes | str,
         nvc,
         device_index: int,
         max_width: int,
@@ -414,6 +415,36 @@ class PyNvVideoCodecDecoderSlot:
         max_width: int,
         max_height: int,
     ):
+        decoder_source, track_id = (
+            certified_videos.decoder_input(source)
+            if certified_videos is not None
+            else (source, 0)
+        )
+        try:
+            self._load_source(decoder_source, nvc, device_index, max_width, max_height)
+        except _pynvvideocodec_exception_types(nvc) + (OSError,):
+            if not track_id:
+                raise
+            self.reset()
+            self._load_source(source, nvc, device_index, max_width, max_height)
+            track_id = 0
+        if certified_videos is not None:
+            assert self.decoder is not None
+            bind = getattr(
+                self.decoder.simple_decoder, "_bind_certified_hev1_track", None
+            )
+            if bind is not None:
+                bind(track_id)
+        return self.decoder
+
+    def _load_source(
+        self,
+        source: bytes | str,
+        nvc,
+        device_index: int,
+        max_width: int,
+        max_height: int,
+    ) -> None:
         if self.decoder is None:
             self._construct(source, nvc, device_index, max_width, max_height)
         elif self.source != source:
@@ -428,7 +459,6 @@ class PyNvVideoCodecDecoderSlot:
                     # reconfigure unsupported/unsafe for this source -> rebuild.
                     self.reset()
                     self._construct(source, nvc, device_index, max_width, max_height)
-        return self.decoder
 
 
 class _PyNvDecoderPool:
@@ -580,7 +610,16 @@ class PyNvVideoCodecVideoBackendMixin:
         max_width: int = PYNVVIDEOCODEC_DEFAULT_MAX_WIDTH,
         max_height: int = PYNVVIDEOCODEC_DEFAULT_MAX_HEIGHT,
     ) -> tuple[int, int]:
-        demuxer = nvc.CreateDemuxer(io.BytesIO(data).readinto)
+        demuxer = None
+        if certified_videos is not None:
+            source, track_id = certified_videos.decoder_input(data)
+            if track_id:
+                try:
+                    demuxer = nvc.CreateDemuxer(source)
+                except _pynvvideocodec_exception_types(nvc) + (OSError,):
+                    demuxer = None
+        if demuxer is None:
+            demuxer = nvc.CreateDemuxer(io.BytesIO(data).readinto)
         width = demuxer.Width()
         height = demuxer.Height()
         caps = _get_decoder_caps(

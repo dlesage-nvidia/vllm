@@ -1293,6 +1293,19 @@ physical chunk ceiling (e.g. `12` for the GB300 benchmark with seven NVDECs).
 These are startup-only settings. Requests wait for GPU memory before entering
 the chunk queue; raise `--mm-ipc-gpu-memory-gb` if the workspace does not fit.
 
+##### Experimental HEVC seek for certified local files
+
+An opt-in PyNvVideoCodec extension can skip non-reference HEVC pictures
+strictly before the requested seek position. This requires Linux, a patched
+PyNvVideoCodec 3.0.0 build, and an offline proof for each trusted local video.
+The launcher verifies and seals the certified files before serving. An `hev1`
+file without a usable proof keeps the ordinary decoder path. Do not use proof
+manifests supplied by API clients, and keep the experimental flags off on
+servers that accept untrusted media.
+
+The native patches, certification scripts, launcher command, and GB300
+validation are in `benchmarks/multimodal_frontend/hevc_trail_n/`.
+
 #### GPU Video Decoding with DeepStream (NVDEC)
 
 By default vLLM decodes video on the CPU. On NVIDIA GPUs you can instead decode

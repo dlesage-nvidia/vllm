@@ -1,0 +1,67 @@
+--- a/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
++++ b/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
+@@ -259,6 +259,8 @@
+     bool bMP4ScannedPresentationMap = false;
+     bool bMP4PresentationMapInvalid = false;
+     bool bCanSkipHevcTrailN = false;
++    uint32_t hev1CandidateTrack = 0;
++    bool bCertifiedHev1 = false;
+     bool bMP4CompositionShiftCalibrated = true;
+     std::unordered_map<int64_t, int64_t> mp4CompositionOffsetByPosition;
+     int64_t nPTSoffset = 0;
+@@ -1167,6 +1169,8 @@
+     void ParseMP4PresentationFramePts(const char* filePath)
+     {
+         bCanSkipHevcTrailN = false;
++        hev1CandidateTrack = 0;
++        bCertifiedHev1 = false;
+         mp4PresentationFramePts.clear();
+         mp4PresentationToDecodeSampleIndex.clear();
+         mp4PresentationSeekPts.clear();
+@@ -1880,6 +1884,19 @@
+                         const char* setting = std::getenv("PYNVVC_HEVC_CHECK_ONLY");
+                         return setting && std::strcmp(setting, "1") == 0;
+                     }();
++                    static const bool enableCertifiedHev1 = [] {
++                        const char* setting = std::getenv("PYNVVC_HEVC_CERTIFIED_HEV1");
++                        return setting && std::strcmp(setting, "1") == 0;
++                    }();
++                    if (enableCertifiedHev1 && !hasMovieExtendsBox && moovChild == moov.end &&
++                        !bMP4PresentationMapInvalid && sampleDescriptionCount == 1 && sampleToChunkCount == 1 &&
++                        params->codec_id == AV_CODEC_ID_HEVC && params->codec_tag == MakeCodecTag('h', 'e', 'v', '1') &&
++                        params->extradata_size > 0 && params->extradata_size <= 16 * 1024 &&
++                        sampleDescriptionBox.end - sampleDescriptionBox.payloadStart <= 16 * 1024 &&
++                        hevc_trail_n::SingleHevcSampleEntry(data.data() + sampleDescriptionBox.payloadStart,
++                            sampleDescriptionBox.end - sampleDescriptionBox.payloadStart,
++                            params->extradata, params->extradata_size, true))
++                        hev1CandidateTrack = trackId;
+                     if (checkHev1AndFallBack && params->codec_id == AV_CODEC_ID_HEVC &&
+                         params->codec_tag == MakeCodecTag('h', 'e', 'v', '1'))
+                     {
+@@ -2391,7 +2408,12 @@
+     /** Key frame indices parsed from MP4 stss. Uses presentation-order frame indices when MP4 timing is available. */
+     const std::vector<uint32_t>& GetMP4StssKeyFrameIndices() const { return mp4StssKeyFrameIndices; }
+ 
+-    bool CanSkipHevcTrailN() const { return bCanSkipHevcTrailN; }
++    bool CanSkipHevcTrailN() const { return bCanSkipHevcTrailN || bCertifiedHev1; }
++    bool BindCertifiedHev1Track(uint32_t trackId)
++    {
++        bCertifiedHev1 = trackId != 0 && trackId == hev1CandidateTrack;
++        return bCertifiedHev1;
++    }
+ 
+     bool TryGetMP4PresentationFramePts(uint32_t frameIndex, int64_t& pts) const
+     {
+--- a/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp
++++ b/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp
+@@ -297,6 +297,10 @@
+         .def(py::init<>())
+         .def("get_batch_frames", &SimpleDecoder::GetBatchFrames)
+         .def("get_batch_frames_by_index", &SimpleDecoder::GetBatchFramesByIndex)
++        .def("_bind_certified_hev1_track", [](SimpleDecoder& decoder, uint32_t trackId) {
++            auto* common = decoder.GetDecoderCommonInstance();
++            return common && common->GetDemuxer() && common->GetDemuxer()->BindCertifiedHev1Track(trackId);
++        })
+         .def("get_stream_metadata", &SimpleDecoder::GetStreamMetadata)
+         .def("get_scanned_stream_metadata", &SimpleDecoder::GetScannedStreamMetadata)
+         .def("seek_to_index", &SimpleDecoder::SeekToIndex)

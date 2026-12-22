@@ -1,0 +1,43 @@
+{
+  "samples_per_mode": 96,
+  "server_starts": 1,
+  "route_counts": {
+    "bytes": 106,
+    "file": 106
+  },
+  "bytes_mean_ms": 1096.826002375,
+  "file_mean_ms": 926.92499678125,
+  "bytes_median_ms": 977.87982,
+  "file_median_ms": 833.1879175,
+  "bytes_p95_ms": 1775.354946,
+  "file_p95_ms": 1455.188954,
+  "ttft_reduction_percent": 15.490242319735003,
+  "ttft_speedup_factor": 1.1832953110378204,
+  "paired_video_bootstrap_lower_95_reduction_percent": 11.324391641681553,
+  "paired_arm_order_reduction_percent": [
+    15.857613998701304,
+    15.119975845899514
+  ],
+  "arms": [
+    {
+      "mode": 0,
+      "mean_ms": 1101.1303977916666,
+      "p95_ms": 1775.354946
+    },
+    {
+      "mode": 1,
+      "mean_ms": 926.5173896875,
+      "p95_ms": 1453.854834
+    },
+    {
+      "mode": 1,
+      "mean_ms": 927.332603875,
+      "p95_ms": 1455.188954
+    },
+    {
+      "mode": 0,
+      "mean_ms": 1092.5216069583332,
+      "p95_ms": 1770.478339
+    }
+  ]
+}

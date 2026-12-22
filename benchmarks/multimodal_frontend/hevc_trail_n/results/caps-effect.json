@@ -1,0 +1,42 @@
+{
+  "samples_per_mode": 96,
+  "server_starts": 1,
+  "route_counts": {
+    "callback": 106,
+    "file": 106
+  },
+  "callback_mean_ms": 928.745819625,
+  "file_mean_ms": 909.4237876458333,
+  "callback_median_ms": 839.210553,
+  "file_median_ms": 820.28649,
+  "callback_p95_ms": 1460.4734,
+  "file_p95_ms": 1448.960756,
+  "file_delta_percent": -2.080443493890327,
+  "file_delta_upper_95_percent": -1.5434703029679309,
+  "paired_order_delta_percent": [
+    -2.0920692973716237,
+    -2.0687928371068143
+  ],
+  "arms": [
+    {
+      "mode": 0,
+      "mean_ms": 929.7374824583334,
+      "p95_ms": 1453.240494
+    },
+    {
+      "mode": 1,
+      "mean_ms": 910.2867300416667,
+      "p95_ms": 1448.960756
+    },
+    {
+      "mode": 1,
+      "mean_ms": 908.5608452499999,
+      "p95_ms": 1438.97321
+    },
+    {
+      "mode": 0,
+      "mean_ms": 927.7541567916667,
+      "p95_ms": 1460.4734
+    }
+  ]
+}

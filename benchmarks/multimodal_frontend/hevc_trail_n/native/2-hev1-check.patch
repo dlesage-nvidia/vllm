@@ -1,0 +1,114 @@
+--- a/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
++++ b/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
+@@ -25,6 +25,7 @@
+ #pragma once
+ 
+ #include "HevcTrailNSkip.h"
++#include <cstdlib>
+ 
+ #ifdef _WIN32
+     #include <string.h>
+@@ -1875,6 +1876,23 @@
+                             data.data() + sampleDescriptionBox.payloadStart,
+                             sampleDescriptionBox.end - sampleDescriptionBox.payloadStart,
+                             params->extradata, params->extradata_size);
++                    static const bool checkHev1AndFallBack = [] {
++                        const char* setting = std::getenv("PYNVVC_HEVC_CHECK_ONLY");
++                        return setting && std::strcmp(setting, "1") == 0;
++                    }();
++                    if (checkHev1AndFallBack && params->codec_id == AV_CODEC_ID_HEVC &&
++                        params->codec_tag == MakeCodecTag('h', 'e', 'v', '1'))
++                    {
++                        const bool metadataCandidate = !hasMovieExtendsBox && moovChild == moov.end &&
++                            !bMP4PresentationMapInvalid && sampleDescriptionCount == 1 &&
++                            sampleToChunkCount == 1 && params->extradata_size > 0 &&
++                            hevc_trail_n::Hev1MetadataCandidate(data.data() + sampleDescriptionBox.payloadStart,
++                                sampleDescriptionBox.end - sampleDescriptionBox.payloadStart,
++                                data.data() + sampleToChunkBox.payloadStart,
++                                sampleToChunkBox.end - sampleToChunkBox.payloadStart,
++                                params->extradata, params->extradata_size);
++                        LOG(DEBUG) << "HEVC hev1 metadata check: candidate=" << metadataCandidate << " forced_fallback=1";
++                    }
+                     return;
+                 }
+             }
+--- a/src/VideoCodecSDKUtils/helper_classes/Utils/HevcTrailNSkip.h
++++ b/src/VideoCodecSDKUtils/helper_classes/Utils/HevcTrailNSkip.h
+@@ -11,13 +11,16 @@
+     return size >= 2 && nal[0] == (type << 1) && nal[1] == 1;
+ }
+ 
+-inline bool SingleTemporalLayerConfiguration(const uint8_t* hvcc, size_t size)
++inline bool SingleTemporalLayerConfiguration(const uint8_t* hvcc, size_t size,
++                                             bool requireCompleteArrays = true)
+ {
+     if (!hvcc || size < 23 || hvcc[0] != 1 || ((hvcc[21] >> 3) & 7) != 1)
+         return false;
+ 
+     size_t offset = 23;
+     unsigned completeParameterSets = 0;
++    if (!requireCompleteArrays && (hvcc[21] & 3) == 2)
++        return false;
+     for (unsigned array = 0; array < hvcc[22]; ++array)
+     {
+         if (size - offset < 3)
+@@ -27,7 +30,10 @@
+         const unsigned count = (unsigned(hvcc[offset]) << 8) | hvcc[offset + 1];
+         offset += 2;
+         const bool parameterSet = type >= 32 && type <= 34;
+-        if (parameterSet && (!(arrayHeader & 128) || !count))
++        if (parameterSet && (!count || (requireCompleteArrays && !(arrayHeader & 128))))
++            return false;
++        if (parameterSet && !requireCompleteArrays &&
++            (count != 1 || (completeParameterSets & (1u << (type - 32)))))
+             return false;
+         for (unsigned index = 0; index < count; ++index)
+         {
+@@ -61,11 +67,13 @@
+            (uint32_t(bytes[2]) << 8) | bytes[3];
+ }
+ 
+-inline bool SingleHvc1SampleEntry(const uint8_t* payload, size_t size,
+-                                 const uint8_t* extradata, size_t extradataSize)
++inline bool SingleHevcSampleEntry(const uint8_t* payload, size_t size,
++                                  const uint8_t* extradata, size_t extradataSize,
++                                  bool hev1Candidate)
+ {
+     if (size < 94 || ReadU32(payload) != 0 || ReadU32(payload + 4) != 1 ||
+-        ReadU32(payload + 8) != size - 8 || std::memcmp(payload + 12, "hvc1", 4) != 0 ||
++        ReadU32(payload + 8) != size - 8 ||
++        std::memcmp(payload + 12, hev1Candidate ? "hev1" : "hvc1", 4) != 0 ||
+         !extradata || extradataSize == 0)
+         return false;
+     bool foundConfig = false;
+@@ -85,7 +93,13 @@
+         }
+         offset += boxSize;
+     }
+-    return foundConfig && SingleTemporalLayerConfiguration(extradata, extradataSize);
++    return foundConfig && SingleTemporalLayerConfiguration(extradata, extradataSize, !hev1Candidate);
++}
++
++inline bool SingleHvc1SampleEntry(const uint8_t* payload, size_t size,
++                                 const uint8_t* extradata, size_t extradataSize)
++{
++    return SingleHevcSampleEntry(payload, size, extradata, extradataSize, false);
+ }
+ 
+ inline bool ReferencesFirstSampleEntry(const uint8_t* payload, size_t size)
+@@ -99,6 +113,15 @@
+     return true;
+ }
+ 
++inline bool Hev1MetadataCandidate(const uint8_t* description, size_t descriptionSize,
++                                  const uint8_t* mapping, size_t mappingSize,
++                                  const uint8_t* extradata, size_t extradataSize)
++{
++    return descriptionSize <= 16 * 1024 && mappingSize <= 256 * 1024 && extradataSize <= 16 * 1024 &&
++        SingleHevcSampleEntry(description, descriptionSize, extradata, extradataSize, true) &&
++        ReferencesFirstSampleEntry(mapping, mappingSize);
++}
++
+ class SeekTimestampEpoch {
+ public:
+     void Reset(bool seekCompleted) { onlyPresentationTimestamps = seekCompleted; }

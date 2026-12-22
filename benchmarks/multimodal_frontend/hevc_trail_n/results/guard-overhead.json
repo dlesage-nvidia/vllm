@@ -1,0 +1,44 @@
+{
+  "samples_per_mode": 96,
+  "server_starts": 1,
+  "route_counts": {
+    "unchecked": 106,
+    "checked": 106
+  },
+  "unchecked_mean_ms": 1399.3095561458333,
+  "checked_mean_ms": 1394.88719146875,
+  "unchecked_median_ms": 1249.447431,
+  "checked_median_ms": 1232.509593,
+  "unchecked_p95_ms": 2137.771001,
+  "checked_p95_ms": 2160.669848,
+  "ttft_overhead_percent": -0.3160390535217994,
+  "ttft_overhead_upper_95_percent": -0.05672251745489909,
+  "point_estimate_within_two_percent": true,
+  "upper_bound_within_two_percent": true,
+  "paired_arm_order_overhead_percent": [
+    -0.05104391289432186,
+    -0.5798537881703036
+  ],
+  "arms": [
+    {
+      "mode": 0,
+      "mean_ms": 1396.1860264166667,
+      "p95_ms": 2124.385647
+    },
+    {
+      "mode": 1,
+      "mean_ms": 1395.4733584374999,
+      "p95_ms": 2153.496401
+    },
+    {
+      "mode": 1,
+      "mean_ms": 1394.3010245,
+      "p95_ms": 2160.669848
+    },
+    {
+      "mode": 0,
+      "mean_ms": 1402.433085875,
+      "p95_ms": 2137.771001
+    }
+  ]
+}

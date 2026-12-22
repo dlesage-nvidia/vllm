@@ -1,0 +1,22 @@
+{
+  "samples": 96,
+  "peak_in_flight": 32,
+  "duration_s": 194.478095684,
+  "requests_per_second": 0.49362885656792277,
+  "prompt_tokens_per_second": 5158.555242283447,
+  "ttft_mean_ms": 8117.286825864583,
+  "ttft_median_ms": 5152.4167095,
+  "ttft_p95_ms": 24315.922544,
+  "e2e_p95_ms": 146422.206426,
+  "completion_tokens_per_second": 1310.769725009048,
+  "mean_completion_tokens": 2655.375,
+  "ttft_p99_ms": 33803.471973,
+  "ttft_after_first_32": {
+    "samples": 64,
+    "mean_ms": 5405.5117588125,
+    "median_ms": 3563.5130040000004,
+    "p95_ms": 14058.40677,
+    "p99_ms": 18300.18963,
+    "over_60s": 0
+  }
+}

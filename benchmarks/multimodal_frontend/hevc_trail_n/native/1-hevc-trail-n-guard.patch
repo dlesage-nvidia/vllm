@@ -1,0 +1,394 @@
+--- /dev/null
++++ b/src/VideoCodecSDKUtils/helper_classes/Utils/HevcTrailNSkip.h
+@@ -0,0 +1,146 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace hevc_trail_n {
++
++inline bool BaseLayerNal(const uint8_t* nal, size_t size, uint8_t type)
++{
++    return size >= 2 && nal[0] == (type << 1) && nal[1] == 1;
++}
++
++inline bool SingleTemporalLayerConfiguration(const uint8_t* hvcc, size_t size)
++{
++    if (!hvcc || size < 23 || hvcc[0] != 1 || ((hvcc[21] >> 3) & 7) != 1)
++        return false;
++
++    size_t offset = 23;
++    unsigned completeParameterSets = 0;
++    for (unsigned array = 0; array < hvcc[22]; ++array)
++    {
++        if (size - offset < 3)
++            return false;
++        const unsigned arrayHeader = hvcc[offset++];
++        const unsigned type = arrayHeader & 63;
++        const unsigned count = (unsigned(hvcc[offset]) << 8) | hvcc[offset + 1];
++        offset += 2;
++        const bool parameterSet = type >= 32 && type <= 34;
++        if (parameterSet && (!(arrayHeader & 128) || !count))
++            return false;
++        for (unsigned index = 0; index < count; ++index)
++        {
++            if (size - offset < 2)
++                return false;
++            const size_t length = (size_t(hvcc[offset]) << 8) | hvcc[offset + 1];
++            offset += 2;
++            if (length < 2 || length > size - offset)
++                return false;
++            const uint8_t* nal = hvcc + offset;
++            if (parameterSet && !BaseLayerNal(nal, length, type))
++                return false;
++            if (type == 32 && (length < 20 || (nal[2] & 3) || (nal[3] & 254) ||
++                               nal[4] != 255 || nal[5] != 255))
++                return false;
++            if (type == 33 && (length < 18 || (nal[2] & 14)))
++                return false;
++            if (type == 34 && length < 5)
++                return false;
++            offset += length;
++        }
++        if (parameterSet)
++            completeParameterSets |= 1u << (type - 32);
++    }
++    return completeParameterSets == 7 && offset == size;
++}
++
++inline uint32_t ReadU32(const uint8_t* bytes)
++{
++    return (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) |
++           (uint32_t(bytes[2]) << 8) | bytes[3];
++}
++
++inline bool SingleHvc1SampleEntry(const uint8_t* payload, size_t size,
++                                 const uint8_t* extradata, size_t extradataSize)
++{
++    if (size < 94 || ReadU32(payload) != 0 || ReadU32(payload + 4) != 1 ||
++        ReadU32(payload + 8) != size - 8 || std::memcmp(payload + 12, "hvc1", 4) != 0 ||
++        !extradata || extradataSize == 0)
++        return false;
++    bool foundConfig = false;
++    for (size_t offset = 94; offset < size;)
++    {
++        if (size - offset < 8)
++            return false;
++        const uint32_t boxSize = ReadU32(payload + offset);
++        if (boxSize < 8 || boxSize > size - offset)
++            return false;
++        if (std::memcmp(payload + offset + 4, "hvcC", 4) == 0)
++        {
++            if (foundConfig || boxSize - 8 != extradataSize ||
++                std::memcmp(payload + offset + 8, extradata, extradataSize) != 0)
++                return false;
++            foundConfig = true;
++        }
++        offset += boxSize;
++    }
++    return foundConfig && SingleTemporalLayerConfiguration(extradata, extradataSize);
++}
++
++inline bool ReferencesFirstSampleEntry(const uint8_t* payload, size_t size)
++{
++    if (size < 20 || (size - 8) % 12 != 0 || ReadU32(payload) != 0 ||
++        ReadU32(payload + 4) != (size - 8) / 12)
++        return false;
++    for (size_t offset = 16; offset < size; offset += 12)
++        if (ReadU32(payload + offset) != 1)
++            return false;
++    return true;
++}
++
++class SeekTimestampEpoch {
++public:
++    void Reset(bool seekCompleted) { onlyPresentationTimestamps = seekCompleted; }
++
++    bool Submit(bool hasPacket, bool hasPresentationTimestamp)
++    {
++        onlyPresentationTimestamps &= hasPacket && hasPresentationTimestamp;
++        return onlyPresentationTimestamps;
++    }
++
++private:
++    bool onlyPresentationTimestamps = false;
++};
++
++inline bool AllSlicesAreBaseLayerTrailN(const uint8_t* bitstream, size_t size,
++                                       const unsigned* offsets, unsigned count)
++{
++    if (!bitstream || !offsets || !count || count > size / 6)
++        return false;
++    for (unsigned index = 0; index < count; ++index)
++    {
++        const size_t start = offsets[index];
++        const size_t end = index + 1 < count ? offsets[index + 1] : size;
++        if (end > size || start >= end || end - start < 6)
++            return false;
++        const uint8_t* nal = bitstream + start;
++        if (nal[0] || nal[1])
++            return false;
++        const size_t prefix = nal[2] == 1 ? 3 : (!nal[2] && nal[3] == 1 ? 4 : 0);
++        if (!prefix || end - start <= prefix + 2 || !BaseLayerNal(nal + prefix, end - start - prefix, 0))
++            return false;
++    }
++    return true;
++}
++
++inline bool CanSkipPicture(bool sourceEligible, bool zeroLatency, bool fieldPicture, bool intraPicture,
++                           int64_t picturePts, int64_t seekCutoff, const uint8_t* bitstream, size_t size,
++                           const unsigned* offsets, unsigned sliceCount)
++{
++    return sourceEligible && !zeroLatency && !fieldPicture && !intraPicture &&
++        picturePts > 0 && picturePts < seekCutoff &&
++        AllSlicesAreBaseLayerTrailN(bitstream, size, offsets, sliceCount);
++}
++
++}
+--- a/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
++++ b/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
+@@ -24,6 +24,8 @@
+  */
+ #pragma once
+ 
++#include "HevcTrailNSkip.h"
++
+ #ifdef _WIN32
+     #include <string.h>
+     #define strcasecmp _stricmp
+@@ -255,6 +257,7 @@
+     bool bMP4EditedIndexPresentationMap = false;
+     bool bMP4ScannedPresentationMap = false;
+     bool bMP4PresentationMapInvalid = false;
++    bool bCanSkipHevcTrailN = false;
+     bool bMP4CompositionShiftCalibrated = true;
+     std::unordered_map<int64_t, int64_t> mp4CompositionOffsetByPosition;
+     int64_t nPTSoffset = 0;
+@@ -1162,6 +1165,7 @@
+ 
+     void ParseMP4PresentationFramePts(const char* filePath)
+     {
++        bCanSkipHevcTrailN = false;
+         mp4PresentationFramePts.clear();
+         mp4PresentationToDecodeSampleIndex.clear();
+         mp4PresentationSeekPts.clear();
+@@ -1290,6 +1294,9 @@
+         MP4BoxInfo chunkOffsetsBox = {};
+         MP4BoxInfo sampleToChunkBox = {};
+         MP4BoxInfo sampleSizesBox = {};
++        MP4BoxInfo sampleDescriptionBox = {};
++        unsigned sampleDescriptionCount = 0;
++        unsigned sampleToChunkCount = 0;
+         bool sampleTablesValid = false;
+ 
+         auto parse_mdhd_timescale = [&](const MP4BoxInfo& box, uint32_t& timescale) -> bool {
+@@ -1423,6 +1430,12 @@
+                 else if (box.type == 0x73747363u) /* stsc */
+                 {
+                     sampleToChunkBox = box;
++                    ++sampleToChunkCount;
++                }
++                else if (box.type == 0x73747364u)
++                {
++                    ++sampleDescriptionCount;
++                    sampleDescriptionBox = box;
+                 }
+                 else if (box.type == 0x7374737au || box.type == 0x73747a32u) /* stsz/stz2 */
+                 {
+@@ -1775,6 +1788,8 @@
+                 chunkOffsetsBox = {};
+                 sampleToChunkBox = {};
+                 sampleSizesBox = {};
++                sampleDescriptionCount = 0;
++                sampleToChunkCount = 0;
+                 sampleTablesValid = false;
+                 uint32_t timescale = 0;
+                 std::vector<MP4TimeToSampleEntry> stts;
+@@ -1850,6 +1865,16 @@
+                     {
+                         bMP4PresentationMapInvalid = !sampleTablesValid || !build_presentation_pts(timescale, stts, ctts);
+                     }
++                    const auto* params = fmtc->streams[iVideoStream]->codecpar;
++                    bCanSkipHevcTrailN = !hasMovieExtendsBox && moovChild == moov.end &&
++                        !bMP4PresentationMapInvalid && sampleDescriptionCount == 1 && sampleToChunkCount == 1 &&
++                        params->codec_id == AV_CODEC_ID_HEVC && params->codec_tag == MakeCodecTag('h', 'v', 'c', '1') &&
++                        hevc_trail_n::ReferencesFirstSampleEntry(data.data() + sampleToChunkBox.payloadStart,
++                            sampleToChunkBox.end - sampleToChunkBox.payloadStart) &&
++                        params->extradata_size > 0 && hevc_trail_n::SingleHvc1SampleEntry(
++                            data.data() + sampleDescriptionBox.payloadStart,
++                            sampleDescriptionBox.end - sampleDescriptionBox.payloadStart,
++                            params->extradata, params->extradata_size);
+                     return;
+                 }
+             }
+@@ -2348,6 +2373,8 @@
+     /** Key frame indices parsed from MP4 stss. Uses presentation-order frame indices when MP4 timing is available. */
+     const std::vector<uint32_t>& GetMP4StssKeyFrameIndices() const { return mp4StssKeyFrameIndices; }
+ 
++    bool CanSkipHevcTrailN() const { return bCanSkipHevcTrailN; }
++
+     bool TryGetMP4PresentationFramePts(uint32_t frameIndex, int64_t& pts) const
+     {
+         if (bMP4PresentationMapInvalid || (bMP4EditedIndexPresentationMap && !bMP4CompositionShiftCalibrated))
+--- a/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.h
++++ b/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.h
+@@ -457,7 +457,11 @@
+     *   @brief  This function sets pts of seeked frame. decode can skip reading frames having pts < seek frame pts
+     *   @param  pts - pts of seeked frame
+     */
+-    void setSeekPTS(uint64_t pts) { m_nSeekPts = pts;  }
++    void setSeekPTS(uint64_t pts, bool skipHevcTrailN = false)
++    {
++        m_nSeekPts = pts;
++        m_bSkipHevcTrailN = pts != 0 && skipHevcTrailN;
++    }
+ 
+     /**
+     *   @brief  This function gets session init time.
+@@ -709,6 +713,7 @@
+     bool m_bEnableAsyncAllocations = false;
+     bool m_bLowLatency = false;
+     int64_t m_nSeekPts = 0;
++    bool m_bSkipHevcTrailN = false;
+     // PTS values of input packets marked AV_PKT_FLAG_DISCARD. Populated by
+     // Decode() when discardable=true; entries are consumed (erased) by
+     // HandlePictureDisplay() when the decoded frame with a matching
+--- a/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.cpp
++++ b/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include "../../../Interface/nvcuvid.h"
+ #include "NvDecoder/NvDecoder.h"
++#include "HevcTrailNSkip.h"
+ #include "ColorSpace.h"
+ 
+ #include <iterator>
+@@ -1025,9 +1026,18 @@
+     // The generic ref_pic_flag does not establish VP9 reference independence.
+     // Decode every VP9 coded picture to preserve reference state during seeks;
+     // the display threshold still suppresses output before the requested frame.
+-    bool bSkip = m_eCodec != cudaVideoCodec_VP9 &&
++    const bool hevcEligible = m_bSkipHevcTrailN && m_eCodec == cudaVideoCodec_HEVC;
++    const bool hevcTrailNSkip = hevc_trail_n::CanSkipPicture(hevcEligible, m_bForce_zero_latency,
++        pPicParams->field_pic_flag, pPicParams->intra_pic_flag, pPicParams->timestamp, m_nSeekPts,
++        pPicParams->pBitstreamData, pPicParams->nBitstreamDataLen, pPicParams->pSliceDataOffsets,
++        pPicParams->nNumSlices);
++    const bool bSkip = hevcTrailNSkip || (m_eCodec != cudaVideoCodec_VP9 &&
+         (m_nSeekPts != 0) && !pPicParams->ref_pic_flag &&
+-        (pPicParams->timestamp != 0) && (pPicParams->timestamp < m_nSeekPts);
++        (pPicParams->timestamp != 0) && (pPicParams->timestamp < m_nSeekPts));
++    if (hevcEligible)
++    {
++        LOG(DEBUG) << "HEVC TRAIL_N callback: pts=" << pPicParams->timestamp << " cutoff=" << m_nSeekPts;
++    }
+     
+     if (!bSkip)
+     {
+@@ -1038,7 +1048,8 @@
+         LOG(DEBUG) << "Skipping non-reference picture decode before seek threshold. "
+             << "timestamp=" << pPicParams->timestamp
+             << " seek_pts=" << m_nSeekPts
+-            << " curr_pic_idx=" << pPicParams->CurrPicIdx;
++            << " curr_pic_idx=" << pPicParams->CurrPicIdx
++            << " hevc_trail_n=" << hevcTrailNSkip;
+     }
+     if (m_bForce_zero_latency && ((!pPicParams->field_pic_flag) || (pPicParams->second_field)))
+     {
+@@ -1575,7 +1586,7 @@
+     }
+     m_yuvToRgbParamsValid = false;
+     m_discardablePts.clear();
+-    m_nSeekPts = 0;
++    setSeekPTS(0);
+     m_nDecodedFrame = 0;
+     m_nDecodedFrameReturned = 0;
+     m_nDecodePicCnt = 0;
+--- a/src/PyNvVideoCodec/src/SeekUtils.cpp
++++ b/src/PyNvVideoCodec/src/SeekUtils.cpp
+@@ -28,6 +28,8 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <functional>
++#include <cstdlib>
++#include <cstring>
+ #include <iterator>
+ #include <memory>
+ #include <sstream>
+@@ -43,11 +45,11 @@
+         Set(0);
+     }
+ 
+-    void Set(uint64_t pts)
++    void Set(uint64_t pts, bool skipHevcTrailN = false)
+     {
+         if (mDecoder)
+         {
+-            mDecoder->setSeekPTS(pts);
++            mDecoder->setSeekPTS(pts, skipHevcTrailN);
+         }
+     }
+ 
+@@ -220,6 +222,7 @@
+         UnlockFrames();
+     }
+     ScopedDecoderSeekPTS seekPtsScope(mDecoder);
++    hevc_trail_n::SeekTimestampEpoch trailNTimestamps;
+     DebugLogFrameVectors("GetFramesByIdxList:enter", mPendingFrames, mTargetFrames);
+     mTargetFrames.clear();
+     int nVideoBytes = 0;
+@@ -241,6 +244,7 @@
+ 
+     for (const uint32_t& currentTargetIndex : indices)
+     {
++        bool seekCompleted = false;
+         //check with previous target index if IDR lies in between previous and current target
+         std::pair<bool, int64_t> result = ShouldSeek(mPreviousTargetIndex, currentTargetIndex);
+ 
+@@ -264,7 +268,7 @@
+             {
+                 seekIndex = static_cast<uint32_t>(timestamp);
+             }
+-            mDemuxer->Seek(seekIndex);
++            seekCompleted = mDemuxer->Seek(seekIndex);
+             mFramesDecodedTillNow = timestamp;
+             mbDiscontinuityFlag = true;
+             if (containerName == "mp4" || containerName == "matroska,webm")
+@@ -303,6 +307,15 @@
+         uint64_t seekThreshold = bUntrustedMP4Timing ? 0 :
+             GetSeekThresholdPTS(mDemuxer, mVideoStreamPtr, currentTargetIndex);
+         const uint32_t seekThresholdFrameIndex = currentTargetIndex > 0 ? currentTargetIndex - 1 : currentTargetIndex;
++        const char* trailNSkip = std::getenv("PYNVVC_HEVC_TRAIL_N_SKIP");
++        int64_t exactCutoff = 0;
++        const bool skipHevcTrailN = trailNSkip && std::strcmp(trailNSkip, "1") == 0 &&
++            seekThreshold != 0 && bHasExactTargetFramePTS && mDemuxer->CanSkipHevcTrailN() &&
++            TryGetExactFramePresentationTimestamp(mDemuxer, seekThresholdFrameIndex, exactCutoff) &&
++            exactCutoff > 0 && static_cast<uint64_t>(exactCutoff) == seekThreshold && exactCutoff < targetFramePTS;
++        if (trailNSkip && std::strcmp(trailNSkip, "1") == 0)
++            LOG(DEBUG) << "HEVC TRAIL_N indexed seek: eligible=" << skipHevcTrailN
++                << " source_eligible=" << mDemuxer->CanSkipHevcTrailN();
+         if (!bHasExactTargetFramePTS)
+         {
+             targetFramePTS = GetFramePresentationTimestamp(mDemuxer, mVideoStreamPtr, currentTargetIndex);
+@@ -459,8 +472,8 @@
+                 }
+                 mPendingFrames.clear();
+                 mbDiscontinuityFlag = false;
++                trailNTimestamps.Reset(seekCompleted);
+             }
+-            seekPtsScope.Set(seekThreshold);
+             int  numDecodedFrames = 0;
+             CUvideopacketflags flag = CUVID_PKT_TIMESTAMP;
+             if (packetdata.bsl == 0 && packetdata.bsl_data == 0)//check if we reached EOS
+@@ -468,6 +481,10 @@
+                 flag = CUVID_PKT_ENDOFSTREAM;
+                 mbEOSreached = true;
+             }
++            const bool hasTrustedTimestamps = trailNTimestamps.Submit(
++                bRes && packetdata.bsl != 0 && packetdata.bsl_data != 0,
++                packetdata.pts != AV_NOPTS_VALUE);
++            seekPtsScope.Set(seekThreshold, skipHevcTrailN && hasTrustedTimestamps);
+             int64_t packetTimestamp = GetPacketPresentationTimestamp(packetdata);
+ 
+             // Forward AV_PKT_FLAG_DISCARD so NVDEC suppresses surfaced

@@ -854,6 +854,68 @@ def test_pynvvideocodec_native_metadata_error_is_not_chained(
     assert exc_info.value.__context__ is None
 
 
+@pytest.mark.parametrize(
+    ("certified", "file_fails", "expected"),
+    [
+        (True, False, ["file"]),
+        (True, True, ["file", "bytes"]),
+        (False, False, ["bytes"]),
+    ],
+)
+def test_pynvvideocodec_caps_probe_source(monkeypatch, certified, file_fails, expected):
+    calls = []
+    data = b"certified video"
+    handle = "/proc/self/fd/12"
+
+    def create_demuxer(source):
+        if isinstance(source, str):
+            assert source == handle
+            calls.append("file")
+            if file_fails:
+                raise OSError("descriptor could not be opened")
+        else:
+            calls.append("bytes")
+            buffer = bytearray(len(data))
+            assert source(buffer) == len(data) and buffer == data
+        return SimpleNamespace(
+            Width=lambda: 1920,
+            Height=lambda: 1080,
+            GetNvCodecId=lambda: "hevc",
+            ChromaFormat=lambda: "420",
+            BitDepth=lambda: 8,
+        )
+
+    def decoder_input(source):
+        assert source is data
+        return (handle, 1) if certified else (source, 0)
+
+    monkeypatch.setattr(
+        pynvvideocodec_decoders,
+        "certified_videos",
+        SimpleNamespace(decoder_input=decoder_input),
+    )
+
+    class FakeNvc:
+        CreateDemuxer = staticmethod(create_demuxer)
+
+        @staticmethod
+        def GetDecoderCaps(*args):
+            return {
+                "supported": 1,
+                "width_min": 48,
+                "width_max": 4096,
+                "height_min": 16,
+                "height_max": 4096,
+                "mb_num_max": 65536,
+            }
+
+    assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(data, FakeNvc) == (
+        1920,
+        1080,
+    )
+    assert calls == expected
+
+
 def test_pynvvideocodec_rejects_unsupported_decoder_caps():
     class FakeDemuxer:
         def Width(self):
