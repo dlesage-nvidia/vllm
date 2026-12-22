@@ -939,6 +939,12 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
   Because vLLM reserves GPU memory for these slots at startup, this value cannot
   be overridden per request. Benchmark before increasing it because each
   additional slot increases the GPU memory reservation.
+- `parallel_decode`: Off by default. On a server with one visible CUDA device
+  and PyNvVideoCodec 3.0.0, set this startup-only option to `true` to use the
+  detected NVDEC engine count instead of `hw_decoders`. This count bounds the
+  decoder slots per API process and the number of ranges per video. The backend
+  groups samples into ranges at keyframe boundaries and keeps the original
+  sample positions and order. Videos without usable split points decode serially.
 - `keyframe_sampling`: Unset by default, which keeps uniform sampling. Set it
   to `"nearest"` to replace each uniform frame position with the closest
   keyframe, keeping distinct frames in chronological order; if a video has too

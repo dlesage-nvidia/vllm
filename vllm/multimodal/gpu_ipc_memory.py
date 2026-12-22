@@ -166,7 +166,7 @@ def reserve_mm_ipc_gpu_memory(
       multiplied by `api_process_count`.
     * For GPU video backends, a fixed upper bound for each API process's
       retained decoder surfaces and CUDA context. The PyNvVideoCodec surface
-      reservation scales with its configured `hw_decoders` value, and the
+      reservation scales with the resolved decoder slot count, and the
       entire decoder reservation scales with `api_process_count` because
       these resources are not shared between processes.
 
@@ -197,7 +197,7 @@ def reserve_mm_ipc_gpu_memory(
         PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES,
         PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES,
         get_pynvvideocodec_decoder_gpu_memory_bytes,
-        validate_pynvvideocodec_hw_decoders,
+        resolve_pynvvideocodec_decoder_slots,
     )
 
     raw_frame_reserved_bytes = int(mm_config.mm_ipc_gpu_memory_gb * GiB_bytes)
@@ -215,8 +215,9 @@ def reserve_mm_ipc_gpu_memory(
         or codec_backend == PYNVVIDEOCODEC_VIDEO_BACKEND
     )
     hw_decoders = (
-        validate_pynvvideocodec_hw_decoders(
-            video_kwargs.get("hw_decoders", PYNVVIDEOCODEC_DEFAULT_HW_DECODERS)
+        resolve_pynvvideocodec_decoder_slots(
+            video_kwargs.get("hw_decoders", PYNVVIDEOCODEC_DEFAULT_HW_DECODERS),
+            video_kwargs.get("parallel_decode", False),
         )
         if uses_pynvvideocodec
         else 1

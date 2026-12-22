@@ -289,7 +289,11 @@ class VideoBackend(VideoLoader):
                   a host round-trip.
                 - `hw_decoders` (PyNvVideoCodec): maximum number of
                   concurrent decoder slots. Defaults to 2 and must be a
-                  positive integer.
+                  positive integer when `parallel_decode` is disabled.
+                - `parallel_decode` (PyNvVideoCodec): use the GPU's reported
+                  NVDEC count for decoder slots and as the maximum number of
+                  time ranges decoded in parallel per video. Startup-only,
+                  requires one visible CUDA device, and is off by default.
                 - `max_width` / `max_height` (PyNvVideoCodec): optional
                   maximum input dimensions configured for each decoder. Both
                   must be positive integers and set together. Values are

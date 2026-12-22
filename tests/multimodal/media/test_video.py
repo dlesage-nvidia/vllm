@@ -572,6 +572,19 @@ class TestMergeKwargsGpuBackendPolicy:
         )
         assert result["hw_decoders"] == 2
 
+    @pytest.mark.parametrize("configured", [None, False, True])
+    def test_parallel_decode_is_startup_only(self, configured):
+        defaults = {"backend": "pynvvideocodec"}
+        if configured is not None:
+            defaults["parallel_decode"] = configured
+        assert (
+            VideoMediaIO.merge_kwargs(
+                default_kwargs=defaults,
+                runtime_kwargs={"parallel_decode": not configured},
+            )
+            == defaults
+        )
+
     def test_prevents_request_level_pynv_dimension_override(self):
         result = VideoMediaIO.merge_kwargs(
             default_kwargs={

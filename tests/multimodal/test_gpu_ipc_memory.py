@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 import threading
 import time
+from types import ModuleType
 
 import pytest
+import torch
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal.gpu_ipc_memory import (
@@ -19,6 +22,7 @@ from vllm.multimodal.video_decoders.pynvvideocodec import (
     PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES,
     PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES,
     get_pynvvideocodec_decoder_gpu_memory_bytes,
+    nvdec_engine_count,
 )
 from vllm.utils.mem_constants import GiB_bytes
 
@@ -255,6 +259,38 @@ def test_reserve_mm_ipc_gpu_memory_uses_configured_hw_decoders(
     assert reserve_mm_ipc_gpu_memory(available_bytes, mm_config) == (
         available_bytes - _pynvvideocodec_decoder_budget(hw_decoders=3)
     )
+
+
+def test_reserve_mm_ipc_gpu_memory_uses_detected_parallel_decoder_count(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    codec = ModuleType("PyNvVideoCodec")
+    monkeypatch.setattr(
+        codec,
+        "GetDecoderCaps",
+        lambda device: {"num_decoder_engines": 7},
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", codec)
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: 1)
+    config = MultiModalConfig(
+        media_io_kwargs={
+            "video": {
+                "backend": PYNVVIDEOCODEC_VIDEO_BACKEND,
+                "hw_decoders": 2,
+                "parallel_decode": True,
+            }
+        },
+    )
+    available_bytes = 16 * GiB_bytes
+    nvdec_engine_count.cache_clear()
+    try:
+        assert reserve_mm_ipc_gpu_memory(available_bytes, config, 4) == (
+            available_bytes
+            - _pynvvideocodec_decoder_budget(api_process_count=4, hw_decoders=7)
+        )
+    finally:
+        nvdec_engine_count.cache_clear()
 
 
 def test_reserve_mm_ipc_gpu_memory_scales_for_configured_decoder_dimensions(

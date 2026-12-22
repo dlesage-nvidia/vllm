@@ -37,6 +37,7 @@ from vllm.multimodal.video import (
 )
 from vllm.multimodal.video_decoders import decode_video, resolve_video_backend_kwargs
 from vllm.multimodal.video_decoders.opencv import OpenCVVideoBackendMixin
+from vllm.multimodal.video_decoders.partitions import plan_decode_partitions
 from vllm.multimodal.video_decoders.pynvvideocodec import (
     PYNVVIDEOCODEC_DECODE_BATCH_SIZE,
     PYNVVIDEOCODEC_DECODER_CACHE_SIZE,
@@ -217,6 +218,7 @@ def test_decode_video_imports_only_selected_backend(
                 "max_width": 3840,
                 "max_height": 2160,
                 "keyframe_sampling": "nearest",
+                "parallel_decode": False,
             },
         ),
     ],
@@ -249,6 +251,9 @@ def test_video_backend_rejects_options_for_another_decoder():
     with pytest.raises(ValueError, match="keyframe_sampling is not supported"):
         resolve_video_backend_kwargs("opencv", {"keyframe_sampling": "nearest"})
 
+    with pytest.raises(ValueError, match="parallel_decode is not supported"):
+        resolve_video_backend_kwargs("opencv", {"parallel_decode": True})
+
 
 @pytest.mark.parametrize(
     ("targets", "keyframes", "expected"),
@@ -263,6 +268,37 @@ def test_video_backend_rejects_options_for_another_decoder():
 )
 def test_pynvvideocodec_sample_nearest_keyframes(targets, keyframes, expected):
     assert _sample_nearest_keyframes(targets, keyframes, 40) == expected
+
+
+def test_pynvvideocodec_partitions_balance_decode_work_not_sample_count():
+    samples = [39, 42, 43, 79, 81, 82, 83, 121, 122, 123]
+    assert plan_decode_partitions(samples, (0, 40, 80, 120), 160, 2) == (
+        (0, 1),
+        (1, 10),
+    )
+
+
+@pytest.mark.parametrize(
+    ("samples", "keyframes"),
+    [
+        ([3, 18, 25], (10, 20)),
+        ([3, 18, 25], (0, 20, 10)),
+        ([3, 18, 25], (0, 10, 40)),
+        ([3, 18, 18, 25], (0, 10, 20)),
+        ([3, 18, 25, 40], (0, 10, 20)),
+    ],
+    ids=[
+        "missing-origin",
+        "unordered",
+        "off-end-keyframe",
+        "duplicate-sample",
+        "off-end-sample",
+    ],
+)
+def test_pynvvideocodec_partitions_preserve_serial_for_ambiguous_index(
+    samples, keyframes
+):
+    assert plan_decode_partitions(samples, keyframes, 40, 4) == ((0, len(samples)),)
 
 
 def test_pynvvideocodec_rejects_invalid_keyframe_sampling():
@@ -1350,6 +1386,21 @@ def test_pynvvideocodec_chunked_decode_preserves_frame_order():
     assert metadata["frames_indices"] == list(range(65))
     mean_green = frames[..., 1].reshape(65, -1).mean(axis=1)
     np.testing.assert_allclose(mean_green, np.arange(65), atol=5)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_pynvvideocodec_parallel_decode_matches_serial():
+    video = create_long_gop_video(num_frames=80, gop_size=10)
+    loader = VIDEO_LOADER_REGISTRY.load(PYNVVIDEOCODEC_VIDEO_BACKEND)
+    with _fresh_decoder_pool():
+        serial, serial_meta = loader.load_bytes(video, num_frames=48, hw_decoders=1)
+    with _fresh_decoder_pool():
+        for _ in range(2):
+            parallel, parallel_meta = loader.load_bytes(
+                video, num_frames=48, parallel_decode=True
+            )
+            np.testing.assert_array_equal(parallel, serial)
+            assert parallel_meta["frames_indices"] == serial_meta["frames_indices"]
 
 
 # ============================================================================
