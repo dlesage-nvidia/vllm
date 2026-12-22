@@ -817,6 +817,21 @@ def test_same_backend_keeps_codec_options():
     assert result["num_frames"] == 8
 
 
+def test_request_cannot_change_video_decode_partition_settings():
+    configured = {
+        "backend": "pynvvideocodec",
+        "parallel_decode": True,
+        "decode_submission_slots": 12,
+    }
+    assert (
+        VideoMediaIO.merge_kwargs(
+            configured,
+            {"parallel_decode": False, "decode_submission_slots": 1},
+        )
+        == configured
+    )
+
+
 @pytest.mark.parametrize("layout", ["nhwc", "nchw"])
 def test_pynvvc_frames_normalized_to_nhwc(layout: str):
     """PyNvVideoCodec frame batches are normalized to NHWC regardless of the

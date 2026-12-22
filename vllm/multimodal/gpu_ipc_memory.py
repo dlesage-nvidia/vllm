@@ -42,6 +42,10 @@ class MultiModalGPUMemoryLease:
     def release(self) -> None:
         self._pool._release(self)
 
+    def shrink(self, nbytes: int) -> None:
+        """Return unused credit without releasing the remaining bytes."""
+        self._pool._shrink(self, nbytes)
+
     def __enter__(self) -> "MultiModalGPUMemoryLease":
         return self
 
@@ -107,6 +111,16 @@ class MultiModalGPUMemoryPool:
                 return
             self._outstanding.discard(lease.lease_id)
             self._available += lease.nbytes
+            self._cond.notify_all()
+
+    def _shrink(self, lease: MultiModalGPUMemoryLease, nbytes: int) -> None:
+        with self._cond:
+            if lease.lease_id not in self._outstanding:
+                raise RuntimeError("Cannot shrink a released GPU memory lease")
+            if not 0 <= nbytes <= lease.nbytes:
+                raise ValueError("GPU memory lease can only shrink")
+            self._available += lease.nbytes - nbytes
+            lease.nbytes = nbytes
             self._cond.notify_all()
 
 
@@ -226,7 +240,10 @@ def reserve_mm_ipc_gpu_memory(
         or codec_backend == PYNVVIDEOCODEC_VIDEO_BACKEND
     )
     hw_decoders = (
-        get_pynvvideocodec_hw_decoders(video_kwargs.get("hw_decoders"), num_api_servers)
+        get_pynvvideocodec_hw_decoders(
+            video_kwargs.get("hw_decoders"),
+            1 if video_kwargs.get("parallel_decode") is True else num_api_servers,
+        )
         if uses_pynvvideocodec
         else 1
     )

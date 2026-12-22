@@ -358,9 +358,25 @@ def run_headless(args: argparse.Namespace):
 def run_multi_api_server(args: argparse.Namespace):
     with ExitStack() as stack:
         frontend_cuda_ipc_dir = None
+        video_options = (getattr(args, "media_io_kwargs", None) or {}).get("video", {})
         if getattr(args, "frontend_cuda_ipc", False):
             frontend_cuda_ipc_dir = stack.enter_context(
                 TemporaryDirectory(prefix="vmm-", dir="/tmp")
+            )
+        if video_options.get("parallel_decode") is True:
+            if (
+                frontend_cuda_ipc_dir is None
+                or video_options.get("backend") != "pynvvideocodec"
+            ):
+                raise ValueError(
+                    "parallel_decode requires PyNvVideoCodec with --frontend-cuda-ipc"
+                )
+            from vllm.multimodal.video_decoders.pynvvideocodec import (
+                shared_video_submission_queue,
+            )
+
+            stack.enter_context(
+                shared_video_submission_queue(frontend_cuda_ipc_dir, video_options)
             )
         _run_multi_api_server(args, frontend_cuda_ipc_dir)
 

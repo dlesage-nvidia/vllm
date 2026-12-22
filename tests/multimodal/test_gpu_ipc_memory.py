@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -32,6 +33,50 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
 
 NVDEC_ENGINES = 7
+
+
+def test_ipc_reservation_can_wait_without_blocking_producer():
+    pool = MultiModalGPUMemoryPool(1024)
+    producer = CudaIpcProducer(pool)
+    waiting = threading.Event()
+
+    def reserve():
+        waiting.set()
+        return producer.reserve(1024, timeout=5)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        lease = producer.reserve(1024)
+        pending = executor.submit(reserve)
+        try:
+            assert waiting.wait(timeout=2)
+            assert executor.submit(producer.is_healthy).result(timeout=2)
+            assert not pending.done()
+        finally:
+            lease.release()
+        with pending.result(timeout=2):
+            assert pool.available_bytes == 0
+    assert pool.available_bytes == 1024
+
+
+def test_decode_workspace_credit_returns_while_output_is_still_leased():
+    pool = MultiModalGPUMemoryPool(1024)
+    producer = CudaIpcProducer(pool)
+    first = producer.reserve(768)
+    with pytest.raises(RetryableRequestError, match="budget is exhausted"):
+        producer.reserve(768)
+
+    first.shrink(256)
+    with producer.reserve(768):
+        assert pool.available_bytes == 0
+        assert first.nbytes == 256
+        with pytest.raises(ValueError, match="shrink"):
+            first.shrink(257)
+        assert pool.available_bytes == 0
+        first.release()
+        first.release()
+        assert pool.available_bytes == 256
+
+    assert pool.available_bytes == pool.total_bytes
 
 
 def _consume_ipc_pixels(directory, ticket, reading, finish, results):

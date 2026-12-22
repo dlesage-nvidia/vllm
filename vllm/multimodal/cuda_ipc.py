@@ -140,15 +140,20 @@ class CudaIpcProducer:
                 del offer
                 lease.release()
 
-    def reserve(self, nbytes: int) -> MultiModalGPUMemoryLease:
-        """Obtain credit before allocating the result, or reject if full."""
+    def reserve(self, nbytes: int, *, timeout: float = 0) -> MultiModalGPUMemoryLease:
+        """Obtain credit before allocating the result, with optional backpressure."""
         with self._lock:
             self._check_alive()
             self._reap_expired(time.monotonic())
-            try:
-                return self._pool.acquire(nbytes, timeout=0)
-            except TimeoutError as error:
-                raise RetryableRequestError(str(error)) from error
+        try:
+            lease = self._pool.acquire(nbytes, timeout=timeout)
+        except TimeoutError as error:
+            raise RetryableRequestError(str(error)) from error
+        with self._lock:
+            if self._failed:
+                lease.release()
+                self._check_alive()
+        return lease
 
     def publish(
         self, pixels: torch.Tensor, lease: MultiModalGPUMemoryLease

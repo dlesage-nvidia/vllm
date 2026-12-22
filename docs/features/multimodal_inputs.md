@@ -1273,6 +1273,26 @@ restart the serving process group. To compare with CV-CUDA resizing in the
 engine, omit `--frontend-cuda-ipc` and leave the rest of the configuration
 unchanged.
 
+##### Experimental parallel NVDEC for frontend IPC
+
+For frontend CUDA IPC with PyNvVideoCodec, add `"parallel_decode":true` to
+the `video` object in `--media-io-kwargs`. The default is serial per video.
+Parallel decoding uses up to as many chunks as the GPU has physical NVDEC
+engines, cutting only between sampled GOPs. It balances estimated decode work
+and writes the original sampled frames to ordered slices of one CUDA output.
+Sources without usable split points, or with repeated sample indices, use one
+chunk.
+
+The local and shared submission queues prioritize the oldest video among
+ready work, using its arrival at the video decoder. They do not interrupt
+decodes already in progress or idle while older work is not ready. By default,
+each API process can use all NVDEC engines and the shared submission limit is
+the engine count. Set `hw_decoders` to limit slots per process, or
+`decode_submission_slots` to change the shared limit independently of the
+physical chunk ceiling (e.g. `12` for the GB300 benchmark with seven NVDECs).
+These are startup-only settings. Requests wait for GPU memory before entering
+the chunk queue; raise `--mm-ipc-gpu-memory-gb` if the workspace does not fit.
+
 #### GPU Video Decoding with DeepStream (NVDEC)
 
 By default vLLM decodes video on the CPU. On NVIDIA GPUs you can instead decode
