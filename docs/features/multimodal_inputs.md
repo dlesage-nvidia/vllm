@@ -991,6 +991,12 @@ preprocessing. For workloads with large videos and relatively light inference,
 such as video tagging, this can alleviate bottlenecks in CPU-based video
 decoders.
 
+When comparing PyNvVideoCodec 3.0.0 with an older release, repeat the serial
+decode reference with 3.0.0 before changing the serving options. Codec releases
+can produce different RGB samples for the same frame indices. Pin the codec
+version in benchmark environments and compare scheduling changes with that
+same version in both arms.
+
 !!! warning
     [CUDA Multi-Process Service (MPS)](https://docs.nvidia.com/deploy/mps/quick-start.html)
     is required when using this backend. Video decoding runs in the API server
