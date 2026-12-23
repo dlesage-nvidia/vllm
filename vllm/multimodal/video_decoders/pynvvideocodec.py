@@ -68,6 +68,7 @@ class PyNvVideoCodecSourceMetadata(NamedTuple):
     width: int
     height: int
     key_frame_indices: tuple[int, ...] = ()
+    allow_hevc_trail_n_skip: bool = False
 
 
 @lru_cache
@@ -293,6 +294,7 @@ class PyNvVideoCodecDecoderSlot:
         device_index: int,
         max_width: int,
         max_height: int,
+        check_hevc_trail_n: bool,
     ) -> None:
         decoder = nvc.SimpleDecoder(
             file_path,
@@ -304,6 +306,7 @@ class PyNvVideoCodecDecoderSlot:
             decoder_cache_size=PYNVVIDEOCODEC_DECODER_CACHE_SIZE,
             max_width=max_width,
             max_height=max_height,
+            **({"check_hevc_trail_n": True} if check_hevc_trail_n else {}),
         )
         self.decoder = decoder
         self.source_path = file_path
@@ -317,21 +320,36 @@ class PyNvVideoCodecDecoderSlot:
         device_index: int,
         max_width: int,
         max_height: int,
+        *,
+        check_hevc_trail_n: bool = False,
     ):
+        def construct():
+            self._construct(
+                file_path,
+                nvc,
+                device_index,
+                max_width,
+                max_height,
+                check_hevc_trail_n,
+            )
+
         if self.decoder is None:
-            self._construct(file_path, nvc, device_index, max_width, max_height)
+            construct()
         elif self.source_path != file_path:
             if max_width > self.max_width or max_height > self.max_height:
                 self.reset()
-                self._construct(file_path, nvc, device_index, max_width, max_height)
+                construct()
             else:
                 try:
-                    self.decoder.reconfigure_decoder(file_path)
+                    self.decoder.reconfigure_decoder(
+                        file_path,
+                        **({"check_hevc_trail_n": True} if check_hevc_trail_n else {}),
+                    )
                     self.source_path = file_path
                 except Exception:
                     # reconfigure unsupported/unsafe for this source -> rebuild.
                     self.reset()
-                    self._construct(file_path, nvc, device_index, max_width, max_height)
+                    construct()
         return self.decoder
 
 
@@ -519,7 +537,10 @@ class PyNvVideoCodecVideoBackendMixin:
         max_height: int,
         *,
         include_keyframes: bool = False,
+        hevc_trail_n_mode: str = "off",
     ) -> PyNvVideoCodecSourceMetadata:
+        check_hevc = include_keyframes and hevc_trail_n_mode in ("1", "check")
+        allow_hevc_skip = False
         with cls._borrow_decoder_slot() as decoder_slot:
             with cls._torch_stream_context(decoder_slot.stream):
                 decoder = decoder_slot.get_decoder(
@@ -528,6 +549,7 @@ class PyNvVideoCodecVideoBackendMixin:
                     device_index=cls._DEVICE_INDEX,
                     max_width=max_width,
                     max_height=max_height,
+                    **({"check_hevc_trail_n": True} if check_hevc else {}),
                 )
                 key_frame_indices: tuple[int, ...] = ()
                 try:
@@ -536,6 +558,14 @@ class PyNvVideoCodecVideoBackendMixin:
                     # Only scan the entire stream if finding keyframes.
                     if include_keyframes:
                         scanned = decoder.get_scanned_stream_metadata()
+                        if check_hevc:
+                            eligible = scanned.hevc_trail_n_eligible
+                            allow_hevc_skip = eligible and hevc_trail_n_mode == "1"
+                            logger.debug(
+                                "HEVC TRAIL_N scan: eligible=%s skip=%s",
+                                eligible,
+                                allow_hevc_skip,
+                            )
                         key_frame_indices = tuple(
                             int(index)
                             for index in cls._metadata_value(
@@ -569,6 +599,7 @@ class PyNvVideoCodecVideoBackendMixin:
                 width=width,
                 height=height,
                 key_frame_indices=key_frame_indices,
+                allow_hevc_trail_n_skip=allow_hevc_skip,
             )
 
     @classmethod
@@ -581,6 +612,7 @@ class PyNvVideoCodecVideoBackendMixin:
         max_height: int,
         *,
         host_frames=None,
+        allow_hevc_trail_n_skip: bool = False,
     ) -> npt.NDArray:
         import torch
 
@@ -598,6 +630,9 @@ class PyNvVideoCodecVideoBackendMixin:
                     max_height=max_height,
                 )
                 decoded_count = 0
+                decode_kwargs = (
+                    {"allow_hevc_trail_n_skip": True} if allow_hevc_trail_n_skip else {}
+                )
                 for start in range(0, len(frame_idx), PYNVVIDEOCODEC_DECODE_BATCH_SIZE):
                     chunk_indices = frame_idx[
                         start : start + PYNVVIDEOCODEC_DECODE_BATCH_SIZE
@@ -605,7 +640,7 @@ class PyNvVideoCodecVideoBackendMixin:
                     invalid_video = False
                     try:
                         decoded_frames = decoder.get_batch_frames_by_index(
-                            chunk_indices
+                            chunk_indices, **decode_kwargs
                         )
                     except Exception as exc:
                         decoder = None
@@ -717,10 +752,20 @@ class PyNvVideoCodecVideoBackendMixin:
             device="cpu",
             pin_memory=True,
         )
+
         def decode_part(part: DecodePartition) -> bool:
             frames = cls._decode_to_pinned_host(
-                path, indices[part.start : part.stop], nvc, max_width, max_height,
+                path,
+                indices[part.start : part.stop],
+                nvc,
+                max_width,
+                max_height,
                 host_frames=output[part.start : part.stop],
+                **(
+                    {"allow_hevc_trail_n_skip": True}
+                    if source.allow_hevc_trail_n_skip
+                    else {}
+                ),
             )
             return len(frames) == part.stop - part.start
 
@@ -771,12 +816,18 @@ class PyNvVideoCodecVideoBackendMixin:
                 raise ValueError("Invalid or unsupported video file.")
 
             try:
+                hevc_mode = os.environ.get("VLLM_PYNVVC_HEVC_TRAIL_N", "off")
                 gpu_source = cls._read_source_metadata(
                     temp_path,
                     nvc,
                     decoder_max_width,
                     decoder_max_height,
                     include_keyframes=keyframe_sampling is not None or max_chunks > 1,
+                    **(
+                        {"hevc_trail_n_mode": hevc_mode}
+                        if arrival_ns is not None and hevc_mode != "off"
+                        else {}
+                    ),
                 )
             except Exception as exc:
                 if not isinstance(exc, _pynvvideocodec_exception_types(nvc)):

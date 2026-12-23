@@ -953,6 +953,12 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
   keyframe, keeping distinct frames in chronological order; if a video has too
   few keyframes, it falls back to uniform positions for that video.
 
+The experimental `VLLM_PYNVVC_HEVC_TRAIL_N=1` option requires the patched
+PyNvVideoCodec 3.0.0 build described in `benchmarks/multimodal/hevc_trail_n/README.md`.
+It checks each input during parallel decode planning. Eligible videos skip
+non-reference HEVC `TRAIL_N` pictures before the seek cutoff; other videos
+continue on the normal decode path. No input registration is required.
+
 ```bash
 # Example: explicitly use the recommended 2 hardware decoders
 vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \

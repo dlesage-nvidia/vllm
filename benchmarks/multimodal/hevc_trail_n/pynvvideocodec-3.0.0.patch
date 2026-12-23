@@ -1,0 +1,1044 @@
+diff --git a/src/PyNvVideoCodec/decoders/SimpleDecoder.py b/src/PyNvVideoCodec/decoders/SimpleDecoder.py
+index 881f7b1..713370f 100644
+--- a/src/PyNvVideoCodec/decoders/SimpleDecoder.py
++++ b/src/PyNvVideoCodec/decoders/SimpleDecoder.py
+@@ -64,7 +64,8 @@ class SimpleDecoder:
+                  decoder_cache_size = 4,
+                  output_color_type = nvc.OutputColorType.NATIVE,
+                  bWaitForSessionWarmUp = False,
+-                 enableDecodeStats = False):
++                 enableDecodeStats = False,
++                 *, check_hevc_trail_n = False):
+ 
+         self.need_scanned_stream_metadata = need_scanned_stream_metadata
+ 
+@@ -105,7 +106,8 @@ class SimpleDecoder:
+                                                           use_device_memory, max_width,
+                                                           max_height, need_scanned_stream_metadata,
+                                                           decoder_cache_size, output_color_type,
+-                                                          bWaitForSessionWarmUp, enableDecodeStats)
++                                                          bWaitForSessionWarmUp, enableDecodeStats,
++                                                          check_hevc_trail_n)
+         else:
+             raise TypeError(
+                 f"enc_file_path must be str, bytes, bytearray, memoryview, Path, "
+@@ -163,11 +165,12 @@ class SimpleDecoder:
+         """
+         return self.simple_decoder.get_batch_frames(batch_size)
+ 
+-    def get_batch_frames_by_index(self, indices):
++    def get_batch_frames_by_index(self, indices, *, allow_hevc_trail_n_skip=False):
+         """
+         Returns a batch of frames based on the indices
+         Args:
+         indices(list): A list containing the frame indices to be retrieved
++        allow_hevc_trail_n_skip(bool): The exact immutable source was validated by the HEVC packet scan.
+         Returns:
+         DecodedFrame[] : A list of decoded frames
+         """
+@@ -186,7 +189,8 @@ class SimpleDecoder:
+         sorted_validated_indices = sorted(validated_indices)
+         if not sorted_validated_indices:
+             return []
+-        sorted_frames = self.simple_decoder.get_batch_frames_by_index(sorted_validated_indices)
++        sorted_frames = self.simple_decoder.get_batch_frames_by_index(
++            sorted_validated_indices, allow_hevc_trail_n_skip)
+         if len(sorted_frames) != len(sorted_validated_indices):
+             raise RuntimeError("Could not decode every requested frame index. Check the stream presentation timestamps.")
+         mapping = {val: sorted_frames[idx] for idx, val in enumerate(sorted_validated_indices)} 
+@@ -238,7 +242,7 @@ class SimpleDecoder:
+          if not (0 <= index < total_frames):
+             raise IndexError(f"Index {index} is out of range [0, {total_frames-1}]")
+ 
+-    def reconfigure_decoder(self, new_source):
++    def reconfigure_decoder(self, new_source, *, check_hevc_trail_n=False):
+         """
+         Reconfigures the current decoder to use the new source. Internally it
+         holds a cache of decoders. The best available is choosen else a new decoder is
+@@ -267,7 +271,7 @@ class SimpleDecoder:
+             return self.simple_decoder.reconfigure_decoder(source_bytes)
+ 
+         if isinstance(new_source, str):
+-            return self.simple_decoder.reconfigure_decoder(new_source)
++            return self.simple_decoder.reconfigure_decoder(new_source, check_hevc_trail_n)
+ 
+         raise TypeError(
+             f"new_source must be str, bytes, bytearray, memoryview, Path, "
+diff --git a/src/PyNvVideoCodec/inc/DecoderCommon.hpp b/src/PyNvVideoCodec/inc/DecoderCommon.hpp
+index 6548074..2c76448 100644
+--- a/src/PyNvVideoCodec/inc/DecoderCommon.hpp
++++ b/src/PyNvVideoCodec/inc/DecoderCommon.hpp
+@@ -105,7 +105,7 @@ private:
+     void CopyFromScannedStreamMetadata();
+     bool IsScanRequired(FFmpegDemuxer* demuxer, const StreamMetadata& streamMetadata);
+     bool IsScanRequired(const StreamMetadata& streamMetadata);
+-    PendingSourceState PreparePathSource(const std::string& encSource);
++    PendingSourceState PreparePathSource(const std::string& encSource, bool checkHevcTrailN);
+     PendingSourceState PrepareBufferSource(std::shared_ptr<std::vector<uint8_t>> bytes);
+     PendingSourceState PrepareStreamSource(pybind11::object stream);
+     DecoderSelection PrepareDecoderSelection(FFmpegDemuxer* demuxer);
+@@ -137,7 +137,8 @@ public:
+             OutputColorType outputColorType = OutputColorType::NATIVE,
+             bool bWaitForSessionWarmUp = false,
+             bool enableDecodeStats = false,
+-            CudaContextMode cudaContextMode = CudaContextMode::PushPop);
++            CudaContextMode cudaContextMode = CudaContextMode::PushPop,
++            bool checkHevcTrailN = false);
+ 
+     DecoderCommon(std::shared_ptr<std::vector<uint8_t>> bytes,
+             uint32_t gpuId = 0,
+@@ -173,7 +174,7 @@ public:
+     FFmpegDemuxer* GetDemuxer() { return mDemuxer.get(); }
+     void UnlockLockedFrames(uint32_t size) { mDecoder->UnlockLockedFrames(size); }
+     void HandleDecoderInstanceRemoval(const std::optional<NvDecoder*>& decoder);
+-    void ReconfigureDecoder(std::string newSource);
++    void ReconfigureDecoder(std::string newSource, bool checkHevcTrailN = false);
+     void ReconfigureDecoder(std::shared_ptr<std::vector<uint8_t>> bytes);
+     void ReconfigureDecoder(pybind11::object stream);
+     void ReconfigureDecoder();
+diff --git a/src/PyNvVideoCodec/inc/SeekUtils.hpp b/src/PyNvVideoCodec/inc/SeekUtils.hpp
+index 4d5e59c..7238c8e 100644
+--- a/src/PyNvVideoCodec/inc/SeekUtils.hpp
++++ b/src/PyNvVideoCodec/inc/SeekUtils.hpp
+@@ -61,7 +61,7 @@ class SeekUtils {
+ public:
+     void setEOS(bool newVal) { mbEOSreached = true; }
+     SeekUtils(FFmpegDemuxer* demuxer,NvDecoder* decoder);
+-    std::vector<DecodedFrame> GetFramesByIdxList(std::vector<uint32_t> indices, bool bUnlockFrames=true);
++    std::vector<DecodedFrame> GetFramesByIdxList(std::vector<uint32_t> indices, bool bUnlockFrames=true, bool allowHevcTrailNSkip=false);
+     std::vector<DecodedFrame> GetFramesByBatch(uint32_t batchsize);
+     int GetKeyNearestKeyFrameIndexForTarget(AVStream* stream,int64_t idx);
+     uint32_t GetIndexFromTimeStamp(double timeStamp);
+diff --git a/src/PyNvVideoCodec/inc/SimpleDecoder.hpp b/src/PyNvVideoCodec/inc/SimpleDecoder.hpp
+index 2c777ee..61521f3 100644
+--- a/src/PyNvVideoCodec/inc/SimpleDecoder.hpp
++++ b/src/PyNvVideoCodec/inc/SimpleDecoder.hpp
+@@ -54,7 +54,8 @@ public:
+             uint32_t decoderCacheSize = 4,
+             OutputColorType outputColorType = OutputColorType::NATIVE,
+             bool bWaitForSessionWarmUp = false,
+-            bool enableDecodeStats = false);
++            bool enableDecodeStats = false,
++            bool checkHevcTrailN = false);
+ 
+     SimpleDecoder(std::shared_ptr<std::vector<uint8_t>> bytes,
+             uint32_t gpuId = 0,
+@@ -84,12 +85,12 @@ public:
+ 
+     std::vector<DecodedFrame> GetBatchFrames(size_t batchSize);
+     DecodedFrame operator[](uint32_t index);
+-    std::vector<DecodedFrame> GetBatchFramesByIndex(std::vector<uint32_t> indices);
++    std::vector<DecodedFrame> GetBatchFramesByIndex(std::vector<uint32_t> indices, bool allowHevcTrailNSkip = false);
+     StreamMetadata GetStreamMetadata();
+     ScannedStreamMetadata GetScannedStreamMetadata();
+     void SeekToIndex(uint32_t index);
+     uint32_t GetIndexFromTimeInSeconds(float timeInSeconds);
+-    void ReconfigureDecoder(std::string newSource);
++    void ReconfigureDecoder(std::string newSource, bool checkHevcTrailN = false);
+     void ReconfigureDecoder(std::shared_ptr<std::vector<uint8_t>> bytes);
+     void ReconfigureDecoder(pybind11::object stream);
+     DecoderCommon* GetDecoderCommonInstance();
+diff --git a/src/PyNvVideoCodec/src/DecoderCommon.cpp b/src/PyNvVideoCodec/src/DecoderCommon.cpp
+index e43c24f..0f4a361 100644
+--- a/src/PyNvVideoCodec/src/DecoderCommon.cpp
++++ b/src/PyNvVideoCodec/src/DecoderCommon.cpp
+@@ -110,7 +110,7 @@ DecoderCommon::DecoderCommon(const std::string& encSource,
+             OutputColorType outputColorType,
+             bool bWaitForSessionWarmUp,
+             bool enableDecodeStats,
+-            CudaContextMode cudaContextMode) : mGPUId(gpuId),
++            CudaContextMode cudaContextMode, bool checkHevcTrailN) : mGPUId(gpuId),
+             mNeedScannedStreamMetadata(needScannedStreamMetadata),
+             mRequestedScannedStreamMetadata(needScannedStreamMetadata),
+             mUseDeviceMemory(useDeviceMemory),
+@@ -133,8 +133,8 @@ DecoderCommon::DecoderCommon(const std::string& encSource,
+     
+     if (mNeedScannedStreamMetadata)
+     {
+-        mStreamMetaThread = NvThread(std::thread([this, encSource]() {
+-            auto threadDemuxer = std::make_unique<FFmpegDemuxer>(encSource.c_str(), 1000);
++        mStreamMetaThread = NvThread(std::thread([this, encSource, checkHevcTrailN]() {
++            auto threadDemuxer = std::make_unique<FFmpegDemuxer>(encSource.c_str(), 1000, checkHevcTrailN);
+             threadDemuxer->GetScannedStreamMetadata(mScannedStreamMetadataPromise);
+             // threadDemuxer will be automatically deleted when it goes out of scope
+         }));
+@@ -438,7 +438,7 @@ void DecoderCommon::WaitForStreamMetadata()
+     mDemuxer->UpdateScannedStreamMetadata(mScannedStreamMetadata);
+ }
+ 
+-DecoderCommon::PendingSourceState DecoderCommon::PreparePathSource(const std::string& encSource)
++DecoderCommon::PendingSourceState DecoderCommon::PreparePathSource(const std::string& encSource, bool checkHevcTrailN)
+ {
+     PendingSourceState state;
+     state.sourceType = SourceType::PATH;
+@@ -456,10 +456,10 @@ DecoderCommon::PendingSourceState DecoderCommon::PreparePathSource(const std::st
+     {
+         std::promise<ScannedStreamMetadata> scanPromise;
+         state.scannedStreamMetadataFuture = scanPromise.get_future();
+-        state.streamMetaThread = NvThread(std::thread([encSource, scanPromise = std::move(scanPromise)]() mutable {
++        state.streamMetaThread = NvThread(std::thread([encSource, checkHevcTrailN, scanPromise = std::move(scanPromise)]() mutable {
+             try
+             {
+-                auto threadDemuxer = std::make_unique<FFmpegDemuxer>(encSource.c_str(), 1000);
++                auto threadDemuxer = std::make_unique<FFmpegDemuxer>(encSource.c_str(), 1000, checkHevcTrailN);
+                 threadDemuxer->GetScannedStreamMetadata(scanPromise);
+             }
+             catch (...)
+@@ -665,7 +665,7 @@ void DecoderCommon::CommitReconfigure(PendingSourceState sourceState, DecoderSel
+     WarnIfMpeg4UnreliableFrameCount();
+ }
+ 
+-void DecoderCommon::ReconfigureDecoder(std::string encSource)
++void DecoderCommon::ReconfigureDecoder(std::string encSource, bool checkHevcTrailN)
+ {
+     NVTX_SCOPED_RANGE("DecoderCommon::ReconfigureDecoder(path)")
+     {
+@@ -674,7 +674,7 @@ void DecoderCommon::ReconfigureDecoder(std::string encSource)
+     }
+     auto sourceState = [&]() {
+         NVTX_SCOPED_RANGE("DecoderCommon::ReconfigureDecoder::PreparePathSource")
+-        return PreparePathSource(encSource);
++        return PreparePathSource(encSource, checkHevcTrailN);
+     }();
+     auto decoderSelection = [&]() {
+         NVTX_SCOPED_RANGE("DecoderCommon::ReconfigureDecoder::PrepareDecoderSelection")
+diff --git a/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp b/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp
+index 34105fc..4e5d8a0 100644
+--- a/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp
++++ b/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp
+@@ -167,13 +167,14 @@ void Init_PyNvSimpleDecoder(py::module& m)
+             uint32_t decoderCacheSize,
+             OutputColorType outputColorType,
+             bool bWaitForSessionWarmUp,
+-            bool enableDecodeStats
++            bool enableDecodeStats,
++            bool checkHevcTrailN
+         )
+         {
+             try {
+                 return std::make_shared<SimpleDecoder>(encSource, gpuId, cudaContext, cudaStream,
+                     useDeviceMemory, maxWidth, maxHeight, needScannedStreamMetadata,
+-                    decoderCacheSize, outputColorType, bWaitForSessionWarmUp, enableDecodeStats);
++                    decoderCacheSize, outputColorType, bWaitForSessionWarmUp, enableDecodeStats, checkHevcTrailN);
+             }
+             catch (const PyNvVCException<PyNvVCGenericError>& e) {
+                 // Re-throw PyNvVCException as-is
+@@ -204,6 +205,7 @@ void Init_PyNvSimpleDecoder(py::module& m)
+         py::arg("outputColorType") = 0,
+         py::arg("bWaitForSessionWarmUp") = false,
+         py::arg("enableDecodeStats") = false,
++        py::arg("checkHevcTrailN") = false,
+         R"pbdoc(
+         Initialize decoder with set of particular
+         parameters
+@@ -296,7 +298,8 @@ void Init_PyNvSimpleDecoder(py::module& m)
+     py::class_<SimpleDecoder, shared_ptr<SimpleDecoder>>(m, "SimpleDecoder", py::module_local())
+         .def(py::init<>())
+         .def("get_batch_frames", &SimpleDecoder::GetBatchFrames)
+-        .def("get_batch_frames_by_index", &SimpleDecoder::GetBatchFramesByIndex)
++        .def("get_batch_frames_by_index", &SimpleDecoder::GetBatchFramesByIndex,
++            py::arg("indices"), py::arg("allowHevcTrailNSkip") = false)
+         .def("get_stream_metadata", &SimpleDecoder::GetStreamMetadata)
+         .def("get_scanned_stream_metadata", &SimpleDecoder::GetScannedStreamMetadata)
+         .def("seek_to_index", &SimpleDecoder::SeekToIndex)
+@@ -308,11 +311,11 @@ void Init_PyNvSimpleDecoder(py::module& m)
+             },
+             py::arg("newSource"))
+         .def("reconfigure_decoder",
+-            [](SimpleDecoder& decoder, const std::string& newSource)
++            [](SimpleDecoder& decoder, const std::string& newSource, bool checkHevcTrailN)
+             {
+-                decoder.ReconfigureDecoder(newSource);
++                decoder.ReconfigureDecoder(newSource, checkHevcTrailN);
+             },
+-            py::arg("newSource"))
++            py::arg("newSource"), py::arg("checkHevcTrailN") = false)
+         .def("reconfigure_decoder",
+             [](SimpleDecoder& decoder, py::object stream)
+             {
+diff --git a/src/PyNvVideoCodec/src/PyNvVideoCodec.cpp b/src/PyNvVideoCodec/src/PyNvVideoCodec.cpp
+index 3206604..9017e92 100644
+--- a/src/PyNvVideoCodec/src/PyNvVideoCodec.cpp
++++ b/src/PyNvVideoCodec/src/PyNvVideoCodec.cpp
+@@ -84,6 +84,7 @@ PYBIND11_MODULE(_PyNvVideoCodec, m)
+           .def_readonly("bitrate", &ScannedStreamMetadata::bitrate)
+           .def_readonly("codec_name", &ScannedStreamMetadata::codecName)
+           .def_readonly("key_frame_indices", &ScannedStreamMetadata::keyFrameIndices)
++          .def_readonly("hevc_trail_n_eligible", &ScannedStreamMetadata::hevcTrailNEligible)
+           .def_readonly("packet_size", &ScannedStreamMetadata::packetSize)
+           .def_readonly("pts", &ScannedStreamMetadata::pts)
+           .def_readonly("dts", &ScannedStreamMetadata::dts)
+diff --git a/src/PyNvVideoCodec/src/SeekUtils.cpp b/src/PyNvVideoCodec/src/SeekUtils.cpp
+index a5c09d8..e22a63c 100644
+--- a/src/PyNvVideoCodec/src/SeekUtils.cpp
++++ b/src/PyNvVideoCodec/src/SeekUtils.cpp
+@@ -28,6 +28,8 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <functional>
++#include <cstdlib>
++#include <cstring>
+ #include <iterator>
+ #include <memory>
+ #include <sstream>
+@@ -43,11 +45,11 @@ public:
+         Set(0);
+     }
+ 
+-    void Set(uint64_t pts)
++    void Set(uint64_t pts, bool skipHevcTrailN = false)
+     {
+         if (mDecoder)
+         {
+-            mDecoder->setSeekPTS(pts);
++            mDecoder->setSeekPTS(pts, skipHevcTrailN);
+         }
+     }
+ 
+@@ -206,7 +208,7 @@ void SeekUtils::ResetSamplingState()
+     }
+ }
+ 
+-std::vector<DecodedFrame> SeekUtils::GetFramesByIdxList(std::vector<uint32_t> indices, bool bUnlockFrames)
++std::vector<DecodedFrame> SeekUtils::GetFramesByIdxList(std::vector<uint32_t> indices, bool bUnlockFrames, bool allowHevcTrailNSkip)
+ {
+     // Was mislabeled "py::GetNumDecodedFrame" (copy-paste leftover) -- fixed
+     // so nsys traces show the real function this range covers.
+@@ -220,6 +222,7 @@ std::vector<DecodedFrame> SeekUtils::GetFramesByIdxList(std::vector<uint32_t> in
+         UnlockFrames();
+     }
+     ScopedDecoderSeekPTS seekPtsScope(mDecoder);
++    hevc_trail_n::SeekTimestampEpoch trailNTimestamps;
+     DebugLogFrameVectors("GetFramesByIdxList:enter", mPendingFrames, mTargetFrames);
+     mTargetFrames.clear();
+     int nVideoBytes = 0;
+@@ -241,6 +244,7 @@ std::vector<DecodedFrame> SeekUtils::GetFramesByIdxList(std::vector<uint32_t> in
+ 
+     for (const uint32_t& currentTargetIndex : indices)
+     {
++        bool seekCompleted = false;
+         //check with previous target index if IDR lies in between previous and current target
+         std::pair<bool, int64_t> result = ShouldSeek(mPreviousTargetIndex, currentTargetIndex);
+ 
+@@ -264,7 +268,7 @@ std::vector<DecodedFrame> SeekUtils::GetFramesByIdxList(std::vector<uint32_t> in
+             {
+                 seekIndex = static_cast<uint32_t>(timestamp);
+             }
+-            mDemuxer->Seek(seekIndex);
++            seekCompleted = mDemuxer->Seek(seekIndex);
+             mFramesDecodedTillNow = timestamp;
+             mbDiscontinuityFlag = true;
+             if (containerName == "mp4" || containerName == "matroska,webm")
+@@ -303,6 +307,11 @@ std::vector<DecodedFrame> SeekUtils::GetFramesByIdxList(std::vector<uint32_t> in
+         uint64_t seekThreshold = bUntrustedMP4Timing ? 0 :
+             GetSeekThresholdPTS(mDemuxer, mVideoStreamPtr, currentTargetIndex);
+         const uint32_t seekThresholdFrameIndex = currentTargetIndex > 0 ? currentTargetIndex - 1 : currentTargetIndex;
++        int64_t exactCutoff = 0;
++        const bool skipHevcTrailN = allowHevcTrailNSkip &&
++            seekThreshold != 0 && bHasExactTargetFramePTS &&
++            TryGetExactFramePresentationTimestamp(mDemuxer, seekThresholdFrameIndex, exactCutoff) &&
++            exactCutoff > 0 && static_cast<uint64_t>(exactCutoff) == seekThreshold && exactCutoff < targetFramePTS;
+         if (!bHasExactTargetFramePTS)
+         {
+             targetFramePTS = GetFramePresentationTimestamp(mDemuxer, mVideoStreamPtr, currentTargetIndex);
+@@ -459,8 +468,8 @@ std::vector<DecodedFrame> SeekUtils::GetFramesByIdxList(std::vector<uint32_t> in
+                 }
+                 mPendingFrames.clear();
+                 mbDiscontinuityFlag = false;
++                trailNTimestamps.Reset(seekCompleted);
+             }
+-            seekPtsScope.Set(seekThreshold);
+             int  numDecodedFrames = 0;
+             CUvideopacketflags flag = CUVID_PKT_TIMESTAMP;
+             if (packetdata.bsl == 0 && packetdata.bsl_data == 0)//check if we reached EOS
+@@ -468,6 +477,10 @@ std::vector<DecodedFrame> SeekUtils::GetFramesByIdxList(std::vector<uint32_t> in
+                 flag = CUVID_PKT_ENDOFSTREAM;
+                 mbEOSreached = true;
+             }
++            const bool hasTrustedTimestamps = trailNTimestamps.Submit(
++                bRes && packetdata.bsl != 0 && packetdata.bsl_data != 0,
++                packetdata.pts != AV_NOPTS_VALUE);
++            seekPtsScope.Set(seekThreshold, skipHevcTrailN && hasTrustedTimestamps);
+             int64_t packetTimestamp = GetPacketPresentationTimestamp(packetdata);
+ 
+             // Forward AV_PKT_FLAG_DISCARD so NVDEC suppresses surfaced
+diff --git a/src/PyNvVideoCodec/src/SimpleDecoder.cpp b/src/PyNvVideoCodec/src/SimpleDecoder.cpp
+index 9e136a9..284235f 100644
+--- a/src/PyNvVideoCodec/src/SimpleDecoder.cpp
++++ b/src/PyNvVideoCodec/src/SimpleDecoder.cpp
+@@ -63,11 +63,12 @@ SimpleDecoder::SimpleDecoder(const std::string& encSource,
+             uint32_t decoderCacheSize,
+             OutputColorType outputColorType,
+             bool bWaitForSessionWarmUp,
+-            bool enableDecodeStats) : mEncSource(encSource)
++            bool enableDecodeStats, bool checkHevcTrailN) : mEncSource(encSource)
+ {
+     try {
+         mDecoderCommon.reset(new DecoderCommon(encSource, gpuId, cudaContext, cudaStream, useDeviceMemory, maxWidth,
+-                            maxHeight, needScannedStreamMetadata, decoderCacheSize, outputColorType, bWaitForSessionWarmUp, enableDecodeStats));
++                            maxHeight, needScannedStreamMetadata, decoderCacheSize, outputColorType,
++                            bWaitForSessionWarmUp, enableDecodeStats, CudaContextMode::PushPop, checkHevcTrailN));
+         if (!mDecoderCommon->GetDemuxer()->IsSeekable())
+         {
+             PYNVVC_THROW_ERROR_UNSUPPORTED("This stream is not seekable.", CUDA_ERROR_NOT_SUPPORTED);
+@@ -212,7 +213,7 @@ DecodedFrame SimpleDecoder::operator[](uint32_t index)
+     return decoded_frames[0];
+ }
+ 
+-std::vector<DecodedFrame> SimpleDecoder::GetBatchFramesByIndex(std::vector<uint32_t> indices)
++std::vector<DecodedFrame> SimpleDecoder::GetBatchFramesByIndex(std::vector<uint32_t> indices, bool allowHevcTrailNSkip)
+ {
+     ConditionalGilRelease release;
+     CudaContextGuard ctxGuard(mDecoderCommon->GetCUContext(), mDecoderCommon->GetCudaContextMode());
+@@ -230,7 +231,7 @@ std::vector<DecodedFrame> SimpleDecoder::GetBatchFramesByIndex(std::vector<uint3
+         }
+     }
+     ResetDecoderIfRequired(indices);
+-    std::vector<DecodedFrame> decoded_frames = mDecoderCommon->GetPtrToSeekUtils()->GetFramesByIdxList(indices);
++    std::vector<DecodedFrame> decoded_frames = mDecoderCommon->GetPtrToSeekUtils()->GetFramesByIdxList(indices, true, allowHevcTrailNSkip);
+     if (decoded_frames.size() != indices.size())
+     {
+         PYNVVC_THROW_ERROR("Could not decode every requested frame index. Check the stream presentation timestamps.",
+@@ -269,13 +270,13 @@ uint32_t SimpleDecoder::GetIndexFromTimeInSeconds(float timeInSeconds)
+ }
+ 
+ 
+-void SimpleDecoder::ReconfigureDecoder(std::string newSource)
++void SimpleDecoder::ReconfigureDecoder(std::string newSource, bool checkHevcTrailN)
+ {
+     ConditionalGilRelease release;
+     CudaContextGuard ctxGuard(mDecoderCommon->GetCUContext(), mDecoderCommon->GetCudaContextMode());
+ 
+     mDecoderCommon->GetPtrToSeekUtils()->ClearState(true);
+-    mDecoderCommon->ReconfigureDecoder(newSource);
++    mDecoderCommon->ReconfigureDecoder(newSource, checkHevcTrailN);
+     mDecoderCommon->GetPtrToSeekUtils()->Initialize(mDecoderCommon->GetDemuxer(), mDecoderCommon->GetDecoder());
+     mEncSource = newSource;
+     mBufferSource.reset();
+diff --git a/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.cpp b/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.cpp
+index d1f1b19..629de0f 100644
+--- a/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.cpp
++++ b/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include "../../../Interface/nvcuvid.h"
+ #include "NvDecoder/NvDecoder.h"
++#include "HevcTrailNSkip.h"
+ #include "ColorSpace.h"
+ 
+ #include <iterator>
+@@ -1025,9 +1026,18 @@ int NvDecoder::HandlePictureDecode(CUVIDPICPARAMS *pPicParams) {
+     // The generic ref_pic_flag does not establish VP9 reference independence.
+     // Decode every VP9 coded picture to preserve reference state during seeks;
+     // the display threshold still suppresses output before the requested frame.
+-    bool bSkip = m_eCodec != cudaVideoCodec_VP9 &&
++    const bool hevcEligible = m_bSkipHevcTrailN && m_eCodec == cudaVideoCodec_HEVC;
++    const bool hevcTrailNSkip = hevc_trail_n::CanSkipPicture(hevcEligible, m_bForce_zero_latency,
++        pPicParams->field_pic_flag, pPicParams->intra_pic_flag, pPicParams->timestamp, m_nSeekPts,
++        pPicParams->pBitstreamData, pPicParams->nBitstreamDataLen, pPicParams->pSliceDataOffsets,
++        pPicParams->nNumSlices);
++    const bool bSkip = hevcTrailNSkip || (m_eCodec != cudaVideoCodec_VP9 &&
+         (m_nSeekPts != 0) && !pPicParams->ref_pic_flag &&
+-        (pPicParams->timestamp != 0) && (pPicParams->timestamp < m_nSeekPts);
++        (pPicParams->timestamp != 0) && (pPicParams->timestamp < m_nSeekPts));
++    if (hevcEligible)
++    {
++        LOG(DEBUG) << "HEVC TRAIL_N callback: pts=" << pPicParams->timestamp << " cutoff=" << m_nSeekPts;
++    }
+     
+     if (!bSkip)
+     {
+@@ -1038,7 +1048,8 @@ int NvDecoder::HandlePictureDecode(CUVIDPICPARAMS *pPicParams) {
+         LOG(DEBUG) << "Skipping non-reference picture decode before seek threshold. "
+             << "timestamp=" << pPicParams->timestamp
+             << " seek_pts=" << m_nSeekPts
+-            << " curr_pic_idx=" << pPicParams->CurrPicIdx;
++            << " curr_pic_idx=" << pPicParams->CurrPicIdx
++            << " hevc_trail_n=" << hevcTrailNSkip;
+     }
+     if (m_bForce_zero_latency && ((!pPicParams->field_pic_flag) || (pPicParams->second_field)))
+     {
+@@ -1575,7 +1586,7 @@ void NvDecoder::ResetParserForNewSource()
+     }
+     m_yuvToRgbParamsValid = false;
+     m_discardablePts.clear();
+-    m_nSeekPts = 0;
++    setSeekPTS(0);
+     m_nDecodedFrame = 0;
+     m_nDecodedFrameReturned = 0;
+     m_nDecodePicCnt = 0;
+diff --git a/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.h b/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.h
+index 72c0f77..bc4f66e 100644
+--- a/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.h
++++ b/src/VideoCodecSDKUtils/helper_classes/NvCodec/NvDecoder/NvDecoder.h
+@@ -457,7 +457,11 @@ public:
+     *   @brief  This function sets pts of seeked frame. decode can skip reading frames having pts < seek frame pts
+     *   @param  pts - pts of seeked frame
+     */
+-    void setSeekPTS(uint64_t pts) { m_nSeekPts = pts;  }
++    void setSeekPTS(uint64_t pts, bool skipHevcTrailN = false)
++    {
++        m_nSeekPts = pts;
++        m_bSkipHevcTrailN = pts != 0 && skipHevcTrailN;
++    }
+ 
+     /**
+     *   @brief  This function gets session init time.
+@@ -709,6 +713,7 @@ private:
+     bool m_bEnableAsyncAllocations = false;
+     bool m_bLowLatency = false;
+     int64_t m_nSeekPts = 0;
++    bool m_bSkipHevcTrailN = false;
+     // PTS values of input packets marked AV_PKT_FLAG_DISCARD. Populated by
+     // Decode() when discardable=true; entries are consumed (erased) by
+     // HandlePictureDisplay() when the decoded frame with a matching
+diff --git a/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h b/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
+index 9ad1469..7172272 100644
+--- a/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
++++ b/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
+@@ -24,6 +24,9 @@
+  */
+ #pragma once
+ 
++#include "HevcFixedParameterSets.h"
++#include <cstdlib>
++
+ #ifdef _WIN32
+     #include <string.h>
+     #define strcasecmp _stricmp
+@@ -80,6 +83,7 @@ struct ScannedStreamMetadata
+     std::vector<uint32_t> packetSize;
+     std::vector<int64_t> pts;
+     std::vector<int64_t> dts;    
++    bool hevcTrailNEligible = false;
+ };
+ 
+ struct StreamMetadata
+@@ -255,6 +259,7 @@ private:
+     bool bMP4EditedIndexPresentationMap = false;
+     bool bMP4ScannedPresentationMap = false;
+     bool bMP4PresentationMapInvalid = false;
++    uint32_t hevcTrailNSampleCount = 0;
+     bool bMP4CompositionShiftCalibrated = true;
+     std::unordered_map<int64_t, int64_t> mp4CompositionOffsetByPosition;
+     int64_t nPTSoffset = 0;
+@@ -1160,8 +1165,9 @@ private:
+         bMP4CompositionShiftCalibrated = true;
+     }
+ 
+-    void ParseMP4PresentationFramePts(const char* filePath)
++    void ParseMP4PresentationFramePts(const char* filePath, bool checkHevcTrailN = false)
+     {
++        hevcTrailNSampleCount = 0;
+         mp4PresentationFramePts.clear();
+         mp4PresentationToDecodeSampleIndex.clear();
+         mp4PresentationSeekPts.clear();
+@@ -1189,6 +1195,7 @@ private:
+         size_t pos = 0;
+         const uint64_t maxMoov = 64 * 1024 * 1024;
+         int64_t boxPosition = 0;
++        unsigned headerCount = 0;
+         while (boxPosition <= fileSize - 8)
+         {
+             uint8_t header[16] = {};
+@@ -1212,14 +1219,23 @@ private:
+             if (boxSize < headerSize || boxSize > static_cast<uint64_t>(fileSize - boxPosition)) break;
+             if (type == 0x6d6f6f76u) /* moov */
+             {
+-                if (boxSize <= maxMoov)
++                if (!data.empty())
++                    checkHevcTrailN = false;
++                if (data.empty() && boxSize <= maxMoov)
+                 {
+                     data.resize(static_cast<size_t>(boxSize));
+                     std::copy(header, header + headerSize, data.begin());
+                     const int payloadSize = static_cast<int>(boxSize - headerSize);
+                     if (avio_read(io, data.data() + headerSize, payloadSize) != payloadSize) data.clear();
+                 }
+-                break;
++                if (!checkHevcTrailN)
++                    break;
++            }
++            if (type == 0x6d6f6f66u || ++headerCount > 128)
++            {
++                checkHevcTrailN = false;
++                if (!data.empty())
++                    break;
+             }
+             boxPosition += static_cast<int64_t>(boxSize);
+         }
+@@ -1290,6 +1306,9 @@ private:
+         MP4BoxInfo chunkOffsetsBox = {};
+         MP4BoxInfo sampleToChunkBox = {};
+         MP4BoxInfo sampleSizesBox = {};
++        MP4BoxInfo sampleDescriptionBox = {};
++        unsigned sampleDescriptionCount = 0;
++        unsigned sampleToChunkCount = 0;
+         bool sampleTablesValid = false;
+ 
+         auto parse_mdhd_timescale = [&](const MP4BoxInfo& box, uint32_t& timescale) -> bool {
+@@ -1423,6 +1442,12 @@ private:
+                 else if (box.type == 0x73747363u) /* stsc */
+                 {
+                     sampleToChunkBox = box;
++                    ++sampleToChunkCount;
++                }
++                else if (box.type == 0x73747364u)
++                {
++                    ++sampleDescriptionCount;
++                    sampleDescriptionBox = box;
+                 }
+                 else if (box.type == 0x7374737au || box.type == 0x73747a32u) /* stsz/stz2 */
+                 {
+@@ -1775,6 +1800,8 @@ private:
+                 chunkOffsetsBox = {};
+                 sampleToChunkBox = {};
+                 sampleSizesBox = {};
++                sampleDescriptionCount = 0;
++                sampleToChunkCount = 0;
+                 sampleTablesValid = false;
+                 uint32_t timescale = 0;
+                 std::vector<MP4TimeToSampleEntry> stts;
+@@ -1850,6 +1877,18 @@ private:
+                     {
+                         bMP4PresentationMapInvalid = !sampleTablesValid || !build_presentation_pts(timescale, stts, ctts);
+                     }
++                    const auto* params = fmtc->streams[iVideoStream]->codecpar;
++                    if (checkHevcTrailN && boxPosition == fileSize && !hasMovieExtendsBox && moovChild == moov.end &&
++                        !bMP4PresentationMapInvalid && sampleDescriptionCount == 1 && sampleToChunkCount == 1 &&
++                        params->codec_id == AV_CODEC_ID_HEVC && sampleSizesBox.type &&
++                        sampleSizesBox.end - sampleSizesBox.payloadStart >= 12 &&
++                        params->extradata_size > 0 && hevc_trail_n::Hev1MetadataCandidate(
++                            data.data() + sampleDescriptionBox.payloadStart,
++                            sampleDescriptionBox.end - sampleDescriptionBox.payloadStart,
++                            data.data() + sampleToChunkBox.payloadStart,
++                            sampleToChunkBox.end - sampleToChunkBox.payloadStart,
++                            params->extradata, params->extradata_size))
++                        hevcTrailNSampleCount = u32at(sampleSizesBox.payloadStart + 8);
+                     return;
+                 }
+             }
+@@ -1860,7 +1899,7 @@ private:
+     *   @brief  Private constructor to initialize libavformat resources.
+     *   @param  fmtc - Pointer to AVFormatContext allocated inside avformat_open_input()
+     */
+-    FFmpegDemuxer(AVFormatContext *fmtc, int64_t timeScale = 1000 /*Hz*/) : fmtc(fmtc) {
++    FFmpegDemuxer(AVFormatContext *fmtc, int64_t timeScale = 1000 /*Hz*/, bool checkHevcTrailN = false) : fmtc(fmtc) {
+         if (!fmtc) {
+             throw std::runtime_error("No AVFormatContext provided");
+         }
+@@ -2095,7 +2134,7 @@ private:
+         std::string containerName = GetContainerName();
+         if (containerName == "mp4" || containerName == "mov" || containerName == "mpegts") {
+             if (fmtc->url && fmtc->url[0] != '\0') ParseMP4StssKeyFrames(fmtc->url);
+-            ParseMP4PresentationFramePts(fmtc->url);
++            ParseMP4PresentationFramePts(fmtc->url, checkHevcTrailN && bMp4HEVC);
+         }
+     }
+ 
+@@ -2207,8 +2246,8 @@ private:
+ 
+ public:
+     // Make the timescale constructor explicit to avoid ambiguity
+-    explicit FFmpegDemuxer(const char *szFilePath, int64_t timescale = 1000 /*Hz*/) 
+-        : FFmpegDemuxer(CreateFormatContext(szFilePath), timescale) {}
++    explicit FFmpegDemuxer(const char *szFilePath, int64_t timescale = 1000 /*Hz*/, bool checkHevcTrailN = false)
++        : FFmpegDemuxer(CreateFormatContext(szFilePath), timescale, checkHevcTrailN) {}
+     explicit FFmpegDemuxer(DataProvider *pDataProvider)
+         : FFmpegDemuxer(CreateFormatContext(pDataProvider)) {avioc = fmtc->pb;}
+     explicit FFmpegDemuxer(SeekableBytesDataProvider *pProvider, int64_t timescale = 1000 /*Hz*/)
+@@ -3365,8 +3404,30 @@ public:
+             bool isNotMP4 = (container == "matroska,webm" || container == "flv");
+             int64_t previousPts = AV_NOPTS_VALUE;
+             uint32_t keyFrameCount = 0;
+-            while (av_read_frame(fmtc, avPacket) >= 0) 
+-            {
++            const auto* params = fmtc->streams[iVideoStream]->codecpar;
++            hevc_trail_n::FixedParameterSets parameterSets;
++            bool hevcEligible = hevcTrailNSampleCount > 0 && hevcTrailNSampleCount <= 131072 &&
++                parameterSets.Initialize(params->extradata, params->extradata_size);
++            uint32_t checkedPackets = 0;
++            int64_t previousPacketEnd = 0;
++            std::vector<int64_t> discardedPts;
++            int readStatus;
++            while ((readStatus = av_read_frame(fmtc, avPacket)) >= 0)
++            {
++                if (hevcEligible && avPacket->stream_index == iVideoStream)
++                {
++                    hevcEligible = ++checkedPackets <= hevcTrailNSampleCount &&
++                        avPacket->pts != AV_NOPTS_VALUE && avPacket->side_data_elems == 0 &&
++                        !(avPacket->flags & AV_PKT_FLAG_CORRUPT) && avPacket->size > 0 &&
++                        avPacket->pos >= previousPacketEnd && avPacket->pos <= INT64_MAX - avPacket->size &&
++                        parameterSets.CheckPacket(avPacket->data, avPacket->size);
++                    if (hevcEligible)
++                    {
++                        previousPacketEnd = avPacket->pos + avPacket->size;
++                        if (avPacket->flags & AV_PKT_FLAG_DISCARD)
++                            discardedPts.push_back(avPacket->pts);
++                    }
++                }
+                 if (avPacket->flags & AV_PKT_FLAG_DISCARD ||
+                     avPacket->stream_index != iVideoStream) 
+                 {
+@@ -3428,6 +3489,17 @@ public:
+                 ++index;
+             }
+             scannedStreamMetadata.keyFrameIndices = keyFrameIndices;
++            if (hevcEligible && readStatus == AVERROR_EOF && checkedPackets == hevcTrailNSampleCount &&
++                !scannedStreamMetadata.pts.empty())
++            {
++                const auto& pts = scannedStreamMetadata.pts;
++                std::sort(discardedPts.begin(), discardedPts.end());
++                scannedStreamMetadata.hevcTrailNEligible =
++                    std::adjacent_find(pts.begin(), pts.end()) == pts.end() &&
++                    std::adjacent_find(discardedPts.begin(), discardedPts.end()) == discardedPts.end() &&
++                    std::none_of(discardedPts.begin(), discardedPts.end(),
++                        [&pts](int64_t value) { return std::binary_search(pts.begin(), pts.end(), value); });
++            }
+             if (scannedStreamMetadata.duration == 0.0 &&
+                 !scannedStreamMetadata.pts.empty())
+             {
+diff --git a/src/VideoCodecSDKUtils/helper_classes/Utils/HevcFixedParameterSets.h b/src/VideoCodecSDKUtils/helper_classes/Utils/HevcFixedParameterSets.h
+new file mode 100644
+index 0000000..969cff4
+--- /dev/null
++++ b/src/VideoCodecSDKUtils/helper_classes/Utils/HevcFixedParameterSets.h
+@@ -0,0 +1,163 @@
++#pragma once
++
++#include "HevcTrailNSkip.h"
++
++namespace hevc_trail_n {
++
++class PrefixBits {
++public:
++    PrefixBits(const uint8_t* data, size_t size) : data(data), size(size) {}
++
++    unsigned Read(unsigned count)
++    {
++        unsigned value = 0;
++        while (count-- && valid)
++        {
++            if (!remaining)
++            {
++                if (offset < size && zeroes == 2 && data[offset] == 3)
++                {
++                    ++offset;
++                    if (offset == size || data[offset] > 3)
++                    {
++                        valid = false;
++                        break;
++                    }
++                    zeroes = 0;
++                }
++                if (offset == size)
++                {
++                    valid = false;
++                    break;
++                }
++                byte = data[offset++];
++                zeroes = byte == 0 ? zeroes + 1 : 0;
++                remaining = 8;
++            }
++            value = (value << 1) | ((byte >> --remaining) & 1);
++        }
++        return value;
++    }
++
++    unsigned ReadId(unsigned limit)
++    {
++        unsigned leading = 0;
++        while (valid && Read(1) == 0)
++        {
++            if (++leading > 6)
++            {
++                valid = false;
++                return 0;
++            }
++        }
++        const auto id = (1u << leading) - 1 + Read(leading);
++        valid &= id <= limit;
++        return id;
++    }
++
++    bool Good() const { return valid; }
++
++private:
++    const uint8_t* data;
++    size_t size, offset = 0;
++    unsigned zeroes = 0, byte = 0, remaining = 0;
++    bool valid = true;
++};
++
++class FixedParameterSets {
++public:
++    bool Initialize(const uint8_t* hvcc, size_t size)
++    {
++        if (size > 16384 || !SingleTemporalLayerConfiguration(hvcc, size, false))
++            return false;
++        lengthBytes = (hvcc[21] & 3) + 1;
++        size_t offset = 23;
++        for (unsigned array = 0; array < hvcc[22]; ++array)
++        {
++            const unsigned header = hvcc[offset++];
++            const unsigned type = header & 63;
++            const auto count = (unsigned(hvcc[offset]) << 8) | hvcc[offset + 1];
++            offset += 2;
++            if ((header & 64) || (type != 39 && type != 40 && (type < 32 || type > 34)))
++                return false;
++            for (unsigned index = 0; index < count; ++index)
++            {
++                const size_t length = (unsigned(hvcc[offset]) << 8) | hvcc[offset + 1];
++                offset += 2;
++                if (!BaseLayerNal(hvcc + offset, length, type))
++                    return false;
++                if (type >= 32 && type <= 34)
++                    sets[type - 32] = {hvcc + offset, length};
++                offset += length;
++            }
++        }
++        const auto vpsId = sets[0].data[2] >> 4;
++        PrefixBits sps(sets[1].data + 2, sets[1].size - 2);
++        if (sps.Read(4) != unsigned(vpsId) || sps.Read(3) != 0)
++            return false;
++        sps.Read(1);
++        for (unsigned word = 0; word < 3; ++word)
++            sps.Read(32);
++        const auto spsId = sps.ReadId(15);
++        PrefixBits pps(sets[2].data + 2, sets[2].size - 2);
++        ppsId = pps.ReadId(63);
++        return sps.Good() && pps.ReadId(15) == spsId && pps.Good();
++    }
++
++    bool CheckPacket(const uint8_t* data, size_t size) const
++    {
++        if (!data || !size || !lengthBytes)
++            return false;
++        bool picture = false;
++        unsigned pictureType = 0;
++        unsigned nalCount = 0;
++        for (size_t offset = 0; offset < size;)
++        {
++            if (++nalCount > 1024 || size - offset < lengthBytes)
++                return false;
++            size_t length = 0;
++            for (unsigned index = 0; index < lengthBytes; ++index)
++                length = (length << 8) | data[offset++];
++            if (length < 3 || length > size - offset)
++                return false;
++            const auto* nal = data + offset;
++            const unsigned type = nal[0] >> 1;
++            if (!BaseLayerNal(nal, length, type) || type > 40)
++                return false;
++            if (type < 32)
++            {
++                if (type > 9 && (type < 16 || type > 21))
++                    return false;
++                PrefixBits prefix(nal + 2, length - 2);
++                const bool firstSlice = prefix.Read(1);
++                if (type >= 16)
++                    prefix.Read(1);
++                if (prefix.ReadId(63) != ppsId || !prefix.Good() ||
++                    firstSlice == picture || (picture && type != pictureType))
++                    return false;
++                picture = true;
++                pictureType = type;
++            }
++            else if (type <= 34)
++            {
++                const auto& expected = sets[type - 32];
++                if (picture || length != expected.size ||
++                    std::memcmp(nal, expected.data, length) != 0)
++                    return false;
++            }
++            else if (type == 36 || type == 37)
++                return false;
++            offset += length;
++        }
++        return picture;
++    }
++
++private:
++    struct Nal {
++        const uint8_t* data = nullptr;
++        size_t size = 0;
++    } sets[3];
++    unsigned lengthBytes = 0, ppsId = 0;
++};
++
++}
+diff --git a/src/VideoCodecSDKUtils/helper_classes/Utils/HevcTrailNSkip.h b/src/VideoCodecSDKUtils/helper_classes/Utils/HevcTrailNSkip.h
+new file mode 100644
+index 0000000..72b523f
+--- /dev/null
++++ b/src/VideoCodecSDKUtils/helper_classes/Utils/HevcTrailNSkip.h
+@@ -0,0 +1,169 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace hevc_trail_n {
++
++inline bool BaseLayerNal(const uint8_t* nal, size_t size, uint8_t type)
++{
++    return size >= 2 && nal[0] == (type << 1) && nal[1] == 1;
++}
++
++inline bool SingleTemporalLayerConfiguration(const uint8_t* hvcc, size_t size,
++                                             bool requireCompleteArrays = true)
++{
++    if (!hvcc || size < 23 || hvcc[0] != 1 || ((hvcc[21] >> 3) & 7) != 1)
++        return false;
++
++    size_t offset = 23;
++    unsigned completeParameterSets = 0;
++    if (!requireCompleteArrays && (hvcc[21] & 3) == 2)
++        return false;
++    for (unsigned array = 0; array < hvcc[22]; ++array)
++    {
++        if (size - offset < 3)
++            return false;
++        const unsigned arrayHeader = hvcc[offset++];
++        const unsigned type = arrayHeader & 63;
++        const unsigned count = (unsigned(hvcc[offset]) << 8) | hvcc[offset + 1];
++        offset += 2;
++        const bool parameterSet = type >= 32 && type <= 34;
++        if (parameterSet && (!count || (requireCompleteArrays && !(arrayHeader & 128))))
++            return false;
++        if (parameterSet && !requireCompleteArrays &&
++            (count != 1 || (completeParameterSets & (1u << (type - 32)))))
++            return false;
++        for (unsigned index = 0; index < count; ++index)
++        {
++            if (size - offset < 2)
++                return false;
++            const size_t length = (size_t(hvcc[offset]) << 8) | hvcc[offset + 1];
++            offset += 2;
++            if (length < 2 || length > size - offset)
++                return false;
++            const uint8_t* nal = hvcc + offset;
++            if (parameterSet && !BaseLayerNal(nal, length, type))
++                return false;
++            if (type == 32 && (length < 20 || (nal[2] & 3) || (nal[3] & 254) ||
++                               nal[4] != 255 || nal[5] != 255))
++                return false;
++            if (type == 33 && (length < 18 || (nal[2] & 14)))
++                return false;
++            if (type == 34 && length < 5)
++                return false;
++            offset += length;
++        }
++        if (parameterSet)
++            completeParameterSets |= 1u << (type - 32);
++    }
++    return completeParameterSets == 7 && offset == size;
++}
++
++inline uint32_t ReadU32(const uint8_t* bytes)
++{
++    return (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) |
++           (uint32_t(bytes[2]) << 8) | bytes[3];
++}
++
++inline bool SingleHevcSampleEntry(const uint8_t* payload, size_t size,
++                                  const uint8_t* extradata, size_t extradataSize,
++                                  bool hev1Candidate)
++{
++    if (size < 94 || ReadU32(payload) != 0 || ReadU32(payload + 4) != 1 ||
++        ReadU32(payload + 8) != size - 8 ||
++        std::memcmp(payload + 12, hev1Candidate ? "hev1" : "hvc1", 4) != 0 ||
++        !extradata || extradataSize == 0)
++        return false;
++    bool foundConfig = false;
++    for (size_t offset = 94; offset < size;)
++    {
++        if (size - offset < 8)
++            return false;
++        const uint32_t boxSize = ReadU32(payload + offset);
++        if (boxSize < 8 || boxSize > size - offset)
++            return false;
++        if (std::memcmp(payload + offset + 4, "hvcC", 4) == 0)
++        {
++            if (foundConfig || boxSize - 8 != extradataSize ||
++                std::memcmp(payload + offset + 8, extradata, extradataSize) != 0)
++                return false;
++            foundConfig = true;
++        }
++        offset += boxSize;
++    }
++    return foundConfig && SingleTemporalLayerConfiguration(extradata, extradataSize, !hev1Candidate);
++}
++
++inline bool SingleHvc1SampleEntry(const uint8_t* payload, size_t size,
++                                 const uint8_t* extradata, size_t extradataSize)
++{
++    return SingleHevcSampleEntry(payload, size, extradata, extradataSize, false);
++}
++
++inline bool ReferencesFirstSampleEntry(const uint8_t* payload, size_t size)
++{
++    if (size < 20 || (size - 8) % 12 != 0 || ReadU32(payload) != 0 ||
++        ReadU32(payload + 4) != (size - 8) / 12)
++        return false;
++    for (size_t offset = 16; offset < size; offset += 12)
++        if (ReadU32(payload + offset) != 1)
++            return false;
++    return true;
++}
++
++inline bool Hev1MetadataCandidate(const uint8_t* description, size_t descriptionSize,
++                                  const uint8_t* mapping, size_t mappingSize,
++                                  const uint8_t* extradata, size_t extradataSize)
++{
++    return descriptionSize <= 16 * 1024 && mappingSize <= 256 * 1024 && extradataSize <= 16 * 1024 &&
++        SingleHevcSampleEntry(description, descriptionSize, extradata, extradataSize, true) &&
++        ReferencesFirstSampleEntry(mapping, mappingSize);
++}
++
++class SeekTimestampEpoch {
++public:
++    void Reset(bool seekCompleted) { onlyPresentationTimestamps = seekCompleted; }
++
++    bool Submit(bool hasPacket, bool hasPresentationTimestamp)
++    {
++        onlyPresentationTimestamps &= hasPacket && hasPresentationTimestamp;
++        return onlyPresentationTimestamps;
++    }
++
++private:
++    bool onlyPresentationTimestamps = false;
++};
++
++inline bool AllSlicesAreBaseLayerTrailN(const uint8_t* bitstream, size_t size,
++                                       const unsigned* offsets, unsigned count)
++{
++    if (!bitstream || !offsets || !count || count > size / 6)
++        return false;
++    for (unsigned index = 0; index < count; ++index)
++    {
++        const size_t start = offsets[index];
++        const size_t end = index + 1 < count ? offsets[index + 1] : size;
++        if (end > size || start >= end || end - start < 6)
++            return false;
++        const uint8_t* nal = bitstream + start;
++        if (nal[0] || nal[1])
++            return false;
++        const size_t prefix = nal[2] == 1 ? 3 : (!nal[2] && nal[3] == 1 ? 4 : 0);
++        if (!prefix || end - start <= prefix + 2 || !BaseLayerNal(nal + prefix, end - start - prefix, 0))
++            return false;
++    }
++    return true;
++}
++
++inline bool CanSkipPicture(bool sourceEligible, bool zeroLatency, bool fieldPicture, bool intraPicture,
++                           int64_t picturePts, int64_t seekCutoff, const uint8_t* bitstream, size_t size,
++                           const unsigned* offsets, unsigned sliceCount)
++{
++    return sourceEligible && !zeroLatency && !fieldPicture && !intraPicture &&
++        picturePts > 0 && picturePts < seekCutoff &&
++        AllSlicesAreBaseLayerTrailN(bitstream, size, offsets, sliceCount);
++}
++
++}
