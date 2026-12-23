@@ -766,12 +766,23 @@ class MPClient(EngineCoreClient):
             # Serialization setup with tensor queues for multimodal tensor IPC.
             tensor_ipc_sender: TensorIpcSender | None = None
             model_config = getattr(vllm_config, "model_config", None)
-            if model_config is not None and model_config.multimodal_config is not None:
-                mm_tensor_ipc = model_config.multimodal_config.mm_tensor_ipc
-                if mm_tensor_ipc == "torch_shm" and tensor_queue is not None:
-                    tensor_ipc_sender = TensorIpcSender(tensor_queue)
+            mm_config = model_config and model_config.multimodal_config
+            private_rpc_dir = mm_config and mm_config.frontend_cuda_ipc_dir
+            if (
+                mm_config is not None
+                and mm_config.mm_tensor_ipc == "torch_shm"
+                and tensor_queue is not None
+            ):
+                tensor_ipc_sender = TensorIpcSender(tensor_queue)
+            if private_rpc_dir is not None:
+                from vllm.multimodal.cuda_ipc import require_private_engine_socket
 
-            self.encoder = MsgpackEncoder(oob_tensor_consumer=tensor_ipc_sender)
+                require_private_engine_socket(private_rpc_dir, self.input_address)
+                require_private_engine_socket(private_rpc_dir, self.output_address)
+            self.encoder = MsgpackEncoder(
+                oob_tensor_consumer=tensor_ipc_sender,
+                allow_video_cuda_ipc=private_rpc_dir is not None,
+            )
             self.decoder = MsgpackDecoder(EngineCoreOutputs)
 
             dp_size = parallel_config.data_parallel_size

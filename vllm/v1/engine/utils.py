@@ -1167,9 +1167,15 @@ def get_engine_zmq_bind_addresses(
     ):
         client_local_only = False
 
+    model_config = vllm_config.model_config
+    mm_config = model_config.multimodal_config if model_config is not None else None
+    private_rpc_dir = mm_config.frontend_cuda_ipc_dir if mm_config is not None else None
+    if private_rpc_dir is not None and not client_local_only:
+        raise ValueError("Video CUDA IPC does not support remote engines")
+
     def _addr() -> str:
         if client_local_only:
-            return get_open_zmq_ipc_path()
+            return get_open_zmq_ipc_path(private_rpc_dir)
         return get_tcp_uri(host, 0)
 
     return EngineZmqBindAddresses(
@@ -1367,6 +1373,14 @@ def launch_core_engines(
         host,
         parallel_config.data_parallel_rpc_port,
     )
+    if (
+        multimodal_config is not None
+        and multimodal_config.frontend_cuda_ipc_dir is not None
+    ):
+        assert handshake_local_only
+        handshake_address = get_open_zmq_ipc_path(
+            multimodal_config.frontend_cuda_ipc_dir
+        )
 
     if local_engines_only and dp_rank > 0:
         assert not handshake_local_only

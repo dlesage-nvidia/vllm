@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
 from itertools import accumulate
+from math import prod
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -217,11 +218,37 @@ class PlaceholderRange:
         return nested_tensors_equal(self.is_embed, other.is_embed)
 
 
+VIDEO_CUDA_IPC_FIELD = "pixel_values_ipc_video"
+
+
+@dataclass(frozen=True, slots=True)
+class CudaIpcTensor:
+    """An unclaimed, same-host uint8 tensor offered by a frontend producer."""
+
+    producer_id: bytes
+    ticket: bytes
+    shape: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            len(self.producer_id) != 16
+            or len(self.ticket) != 16
+            or not 1 <= len(self.shape) <= 4
+            or any(size <= 0 for size in self.shape)
+        ):
+            raise ValueError("Invalid frontend CUDA IPC reference")
+
+    @property
+    def nbytes(self) -> int:
+        return prod(self.shape)
+
+
 NestedTensors: TypeAlias = Union[
     list["NestedTensors"],
     list["torch.Tensor"],
     "torch.Tensor",
     tuple["torch.Tensor", ...],
+    CudaIpcTensor,
 ]
 """
 Uses a list instead of a tensor if the dimensions of each element do not match.
@@ -551,6 +578,7 @@ class MultiModalBatchedField(BaseMultiModalField):
         data: NestedTensors,
     ) -> Sequence[MultiModalFieldElem]:
         field_factory = self._field_factory()
+        assert not isinstance(data, CudaIpcTensor)
         return [field_factory(item) for item in data]
 
     def _reduce_data(
@@ -592,6 +620,7 @@ class MultiModalFlatField(BaseMultiModalField):
         data: NestedTensors,
     ) -> Sequence[MultiModalFieldElem]:
         field_factory = self._field_factory()
+        assert not isinstance(data, CudaIpcTensor)
         if not is_list_of(self.slices, slice, check="all"):
             assert isinstance(data, torch.Tensor), (
                 "torch.Tensor is required for multiple slices"
@@ -664,7 +693,11 @@ class MultiModalFlatField(BaseMultiModalField):
             return out
 
         assert self.dim == 0, "dim == 0 is required for nested list"
-        return [e for elem in batch for e in elem]
+        nested: list[NestedTensors] = []
+        for elem in batch:
+            assert not isinstance(elem, CudaIpcTensor)
+            nested.extend(elem)
+        return nested
 
 
 @dataclass(frozen=True, kw_only=True)

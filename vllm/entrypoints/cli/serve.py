@@ -4,6 +4,7 @@
 import argparse
 import signal
 import time
+from tempfile import TemporaryDirectory
 
 import uvloop
 
@@ -57,15 +58,36 @@ class ServeSubcommand(CLISubcommand):
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
 
+        rust_frontend_path = (
+            envs.VLLM_RUST_FRONTEND_PATH if envs.VLLM_USE_RUST_FRONTEND else None
+        )
+        frontend_cuda_ipc = getattr(args, "frontend_cuda_ipc", False)
+        if frontend_cuda_ipc and (
+            rust_frontend_path
+            or getattr(args, "grpc_port", None) is not None
+            or args.api_server_count == 0
+            or any(
+                getattr(args, flag, False)
+                for flag in (
+                    "headless",
+                    "grpc",
+                    "enable_scale_out",
+                    "tokens_only",
+                    "data_parallel_multi_port_external_lb",
+                    "trust_request_mm_kwargs",
+                )
+            )
+        ):
+            raise ValueError(
+                "--frontend-cuda-ipc requires local Python HTTP serving without "
+                "scale-out endpoints or request preprocessing overrides"
+            )
+
         if getattr(args, "grpc", False):
             from vllm.entrypoints.launchers.grpc_server import serve_grpc
 
             uvloop.run(serve_grpc(args))
             return
-
-        rust_frontend_path = (
-            envs.VLLM_RUST_FRONTEND_PATH if envs.VLLM_USE_RUST_FRONTEND else None
-        )
 
         if args.headless:
             if args.api_server_count is not None and args.api_server_count > 0:
@@ -149,7 +171,7 @@ class ServeSubcommand(CLISubcommand):
             run_dp_supervisor(args)
         elif args.api_server_count < 1:
             run_headless(args)
-        elif args.api_server_count > 1 or rust_frontend_path:
+        elif args.api_server_count > 1 or rust_frontend_path or frontend_cuda_ipc:
             run_multi_api_server(args)
         else:
             # Single API server (this process).
@@ -171,6 +193,11 @@ class ServeSubcommand(CLISubcommand):
         )
 
         serve_parser = make_arg_parser(serve_parser)
+        serve_parser.add_argument(
+            "--frontend-cuda-ipc",
+            action="store_true",
+            help="Keep one PyNvVideoCodec video on GPU through local Nemotron serving.",
+        )
         serve_parser.epilog = VLLM_SUBCMD_PARSER_EPILOG.format(subcmd=self.name)
         return serve_parser
 
@@ -279,6 +306,16 @@ def run_headless(args: argparse.Namespace):
 
 
 def run_multi_api_server(args: argparse.Namespace):
+    if getattr(args, "frontend_cuda_ipc", False):
+        with TemporaryDirectory(prefix="vmm-", dir="/tmp") as directory:
+            _run_multi_api_server(args, directory)
+    else:
+        _run_multi_api_server(args)
+
+
+def _run_multi_api_server(
+    args: argparse.Namespace, frontend_cuda_ipc_dir: str | None = None
+):
     assert not args.headless
     rust_frontend_path = (
         envs.VLLM_RUST_FRONTEND_PATH if envs.VLLM_USE_RUST_FRONTEND else None
@@ -329,6 +366,10 @@ def run_multi_api_server(args: argparse.Namespace):
 
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+    if frontend_cuda_ipc_dir is not None:
+        from vllm.multimodal.cuda_ipc import configure_serving_cuda_ipc
+
+        configure_serving_cuda_ipc(vllm_config, frontend_cuda_ipc_dir)
 
     if num_api_servers > 1 and envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
         raise ValueError(
@@ -349,63 +390,61 @@ def run_multi_api_server(args: argparse.Namespace):
     api_server_manager: APIServerProcessManager | RustFrontendProcessManager | None = (
         None
     )
+    local_engine_manager = coordinator = None
 
     from vllm.v1.engine.utils import bind_engine_zmq_listeners
 
     zmq_listeners = bind_engine_zmq_listeners(vllm_config, num_api_servers)
     addresses = zmq_listeners.addresses
 
-    with launch_core_engines(
-        vllm_config, executor_class, collect_stats, addresses
-    ) as engine_launch:
-        local_engine_manager = engine_launch.engine_manager
-        coordinator = engine_launch.coordinator
-        addresses = engine_launch.addresses
-        stats_update_address = (
-            coordinator.get_stats_publish_address() if coordinator else None
-        )
-
-        if rust_frontend_path:
-            if parallel_config.local_engines_only:
-                expected_engine_start_index = parallel_config.data_parallel_rank
-                expected_engine_count = parallel_config.data_parallel_size_local
-            else:
-                expected_engine_start_index = 0
-                expected_engine_count = parallel_config.data_parallel_size
-            # Start rust front-end process.
-            api_server_manager = RustFrontendProcessManager(
-                binary_path=rust_frontend_path,
-                sock=sock,
-                grpc_sock=grpc_sock,
-                args=args,
-                input_listener=zmq_listeners.inputs[0],
-                output_listener=zmq_listeners.outputs[0],
-                engine_start_index=expected_engine_start_index,
-                engine_count=expected_engine_count,
-                data_parallel_size=parallel_config.data_parallel_size,
-                stats_update_address=stats_update_address,
-                model_config=vllm_config.model_config,
-            )
-        else:
-            # Start API server(s).
-            api_server_manager = APIServerProcessManager(
-                listen_address=listen_address,
-                sock=sock,
-                args=args,
-                num_servers=num_api_servers,
-                input_listeners=zmq_listeners.inputs,
-                output_listeners=zmq_listeners.outputs,
-                stats_update_address=stats_update_address,
-                tensor_queue=engine_launch.tensor_queue,
-            )
-
-        # Set frontend processes to watch during engine startup.
-        # If any of these processes exit before the engines are up, the engine startup
-        # will be aborted with an error.
-        engine_launch.watched_frontend_processes = api_server_manager.processes
-
-    # Wait for API servers.
     try:
+        with launch_core_engines(
+            vllm_config, executor_class, collect_stats, addresses
+        ) as engine_launch:
+            local_engine_manager = engine_launch.engine_manager
+            coordinator = engine_launch.coordinator
+            addresses = engine_launch.addresses
+            stats_update_address = (
+                coordinator.get_stats_publish_address() if coordinator else None
+            )
+
+            if rust_frontend_path:
+                if parallel_config.local_engines_only:
+                    expected_engine_start_index = parallel_config.data_parallel_rank
+                    expected_engine_count = parallel_config.data_parallel_size_local
+                else:
+                    expected_engine_start_index = 0
+                    expected_engine_count = parallel_config.data_parallel_size
+                # Start rust front-end process.
+                api_server_manager = RustFrontendProcessManager(
+                    binary_path=rust_frontend_path,
+                    sock=sock,
+                    grpc_sock=grpc_sock,
+                    args=args,
+                    input_listener=zmq_listeners.inputs[0],
+                    output_listener=zmq_listeners.outputs[0],
+                    engine_start_index=expected_engine_start_index,
+                    engine_count=expected_engine_count,
+                    data_parallel_size=parallel_config.data_parallel_size,
+                    stats_update_address=stats_update_address,
+                    model_config=vllm_config.model_config,
+                )
+            else:
+                # Start API server(s).
+                api_server_manager = APIServerProcessManager(
+                    listen_address=listen_address,
+                    sock=sock,
+                    args=args,
+                    num_servers=num_api_servers,
+                    input_listeners=zmq_listeners.inputs,
+                    output_listeners=zmq_listeners.outputs,
+                    stats_update_address=stats_update_address,
+                    tensor_queue=engine_launch.tensor_queue,
+                    frontend_cuda_ipc_dir=frontend_cuda_ipc_dir,
+                )
+
+            engine_launch.watched_frontend_processes = api_server_manager.processes
+
         wait_for_completion_or_failure(
             api_server_manager=api_server_manager,
             engine_manager=local_engine_manager,
@@ -423,8 +462,16 @@ def run_multi_api_server(args: argparse.Namespace):
                 deadline if deadline is None else max(deadline - time.monotonic(), 0.0)
             )
 
-        api_server_manager.shutdown(timeout=timeout)
+        if frontend_cuda_ipc_dir is None and api_server_manager is not None:
+            api_server_manager.shutdown(timeout=timeout)
         if local_engine_manager:
             local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
+        if frontend_cuda_ipc_dir is not None and api_server_manager is not None:
+            assert isinstance(local_engine_manager, CoreEngineProcManager)
+            for process in local_engine_manager.processes:
+                process.join()
+            api_server_manager.shutdown(timeout=to_timeout(shutdown_by))
         if coordinator:
             coordinator.shutdown(timeout=to_timeout(shutdown_by))
+        for listener in (*zmq_listeners.inputs, *zmq_listeners.outputs):
+            listener.cleanup()

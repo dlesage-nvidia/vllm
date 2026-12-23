@@ -476,6 +476,8 @@ class MultiModalConfig:
     - "direct_rpc": Use msgspec serialization via RPC
     - "torch_shm": Use torch.multiprocessing shared memory for zero-copy IPC
     Defaults to "direct_rpc". """
+    frontend_cuda_ipc_dir: str | None = None
+    """Private local video IPC directory assigned by the serving launcher."""
     allow_missing_mm_embeddings: bool = False
     """Whether a pre-computed-embedding input may omit the `*_embeds` tensor.
 
@@ -721,6 +723,7 @@ class MultiModalConfig:
             "video_pruning_rate",
             "video_pruning_method",
             "mm_tensor_ipc",
+            "frontend_cuda_ipc_dir",
             "allow_missing_mm_embeddings",
             "mm_ipc_gpu_memory_gb",
         }

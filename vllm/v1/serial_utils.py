@@ -23,7 +23,9 @@ from pydantic_core import core_schema
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import (
+    VIDEO_CUDA_IPC_FIELD,
     BaseMultiModalField,
+    CudaIpcTensor,
     MultiModalBatchedField,
     MultiModalFieldConfig,
     MultiModalFieldElem,
@@ -41,6 +43,16 @@ logger = init_logger(__name__)
 CUSTOM_TYPE_PICKLE = 1
 CUSTOM_TYPE_CLOUDPICKLE = 2
 CUSTOM_TYPE_RAW_VIEW = 3
+
+
+def _require_video_cuda_ipc(allowed: bool, field: BaseMultiModalField) -> None:
+    if (
+        not allowed
+        or not isinstance(field, MultiModalBatchedField)
+        or not field.keep_on_cpu
+    ):
+        raise ValueError("Video CUDA IPC requires the local engine transport")
+
 
 # MultiModalField class serialization type map.
 # These need to list all possible field types and match them
@@ -149,6 +161,8 @@ class MsgpackEncoder:
         self,
         size_threshold: int | None = None,
         oob_tensor_consumer: OOBTensorConsumer | None = None,
+        *,
+        allow_video_cuda_ipc: bool = False,
     ):
         if size_threshold is None:
             size_threshold = envs.VLLM_MSGPACK_ZERO_COPY_THRESHOLD
@@ -159,6 +173,7 @@ class MsgpackEncoder:
         self.aux_buffers: list[bytestr] | None = None
         self.size_threshold = size_threshold
         self.oob_tensor_consumer = oob_tensor_consumer
+        self.allow_video_cuda_ipc = allow_video_cuda_ipc
         if envs.VLLM_ALLOW_INSECURE_SERIALIZATION:
             _log_insecure_serialization_warning()
 
@@ -278,19 +293,29 @@ class MsgpackEncoder:
         }
 
     def _encode_mm_item(self, item: MultiModalKwargsItem) -> dict[str, Any]:
-        return {key: self._encode_mm_field_elem(elem) for key, elem in item.items()}
-
-    def _encode_mm_field_elem(self, elem: MultiModalFieldElem) -> dict[str, Any]:
         return {
-            "data": (
-                None if elem.data is None else self._encode_nested_tensors(elem.data)
-            ),
-            "field": self._encode_mm_field(elem.field),
+            key: self._encode_mm_field_elem(key, elem) for key, elem in item.items()
         }
+
+    def _encode_mm_field_elem(
+        self, key: str, elem: MultiModalFieldElem
+    ) -> dict[str, Any]:
+        data = elem.data
+        encoded: Any
+        if key == VIDEO_CUDA_IPC_FIELD:
+            _require_video_cuda_ipc(self.allow_video_cuda_ipc, elem.field)
+            if not isinstance(data, CudaIpcTensor):
+                raise ValueError("Expected a video CUDA IPC ticket")
+            encoded = (data.producer_id, data.ticket, data.shape)
+        else:
+            encoded = None if data is None else self._encode_nested_tensors(data)
+        return {"data": encoded, "field": self._encode_mm_field(elem.field)}
 
     def _encode_nested_tensors(self, nt: NestedTensors) -> Any:
         if isinstance(nt, torch.Tensor):
             return self._encode_tensor(nt)
+        if isinstance(nt, CudaIpcTensor):
+            raise ValueError("CUDA IPC tickets require the dedicated video field")
         if isinstance(nt, (int, float)):
             # Although it violates NestedTensors type, MultiModalKwargs
             # values are sometimes floats.
@@ -324,6 +349,8 @@ class MsgpackDecoder:
         t: Any | None = None,
         share_mem: bool = True,
         oob_tensor_provider: OOBTensorProvider | None = None,
+        *,
+        allow_video_cuda_ipc: bool = False,
     ):
         self.share_mem = share_mem
         self.pin_tensors = PIN_MEMORY
@@ -333,6 +360,7 @@ class MsgpackDecoder:
         )
         self.aux_buffers: Sequence[bytestr] = ()
         self.oob_tensor_provider = oob_tensor_provider
+        self.allow_video_cuda_ipc = allow_video_cuda_ipc
         if envs.VLLM_ALLOW_INSECURE_SERIALIZATION:
             _log_insecure_serialization_warning()
 
@@ -433,13 +461,12 @@ class MsgpackDecoder:
 
     def _decode_mm_item(self, obj: dict[str, Any]) -> MultiModalKwargsItem:
         return MultiModalKwargsItem(
-            {key: self._decode_mm_field_elem(elem) for key, elem in obj.items()}
+            {key: self._decode_mm_field_elem(key, elem) for key, elem in obj.items()}
         )
 
-    def _decode_mm_field_elem(self, obj: dict[str, Any]) -> MultiModalFieldElem:
-        if obj["data"] is not None:
-            obj["data"] = self._decode_nested_tensors(obj["data"])
-
+    def _decode_mm_field_elem(
+        self, key: str, obj: dict[str, Any]
+    ) -> MultiModalFieldElem:
         # Reconstruct the field processor using MultiModalFieldConfig
         factory_meth_name, factory_kw = obj["field"]
         factory_meth = getattr(MultiModalFieldConfig, factory_meth_name)
@@ -449,7 +476,13 @@ class MsgpackDecoder:
         if factory_meth_name == "flat":
             factory_kw["slices"] = self._decode_nested_slices(factory_kw["slices"])
 
-        obj["field"] = factory_meth("", **factory_kw).field
+        obj["field"] = field = factory_meth("", **factory_kw).field
+        if key == VIDEO_CUDA_IPC_FIELD:
+            _require_video_cuda_ipc(self.allow_video_cuda_ipc, field)
+            parts = msgspec.convert(obj["data"], tuple[bytes, bytes, tuple[int, ...]])
+            obj["data"] = CudaIpcTensor(*parts)
+        elif obj["data"] is not None:
+            obj["data"] = self._decode_nested_tensors(obj["data"])
         return MultiModalFieldElem(**obj)
 
     def _decode_nested_tensors(self, obj: Any) -> NestedTensors:

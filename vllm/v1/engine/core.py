@@ -2256,9 +2256,20 @@ class EngineCoreProc(EngineCore):
         ready_event: threading.Event,
     ):
         """Input socket IO thread."""
+        mm_config = self.vllm_config.model_config.multimodal_config
+        private_rpc_dir = (
+            mm_config.frontend_cuda_ipc_dir if mm_config is not None else None
+        )
+        if private_rpc_dir is not None:
+            from vllm.multimodal.cuda_ipc import require_private_engine_socket
+
+            for address in input_addresses:
+                require_private_engine_socket(private_rpc_dir, address)
         # Msgpack serialization decoding with optional tensor IPC receiver.
         add_request_decoder = MsgpackDecoder(
-            EngineCoreRequest, oob_tensor_provider=self.tensor_ipc_receiver
+            EngineCoreRequest,
+            oob_tensor_provider=self.tensor_ipc_receiver,
+            allow_video_cuda_ipc=private_rpc_dir is not None,
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
 

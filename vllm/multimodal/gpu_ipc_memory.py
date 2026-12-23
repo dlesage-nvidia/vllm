@@ -44,6 +44,10 @@ class MultiModalGPUMemoryLease:
     def release(self) -> None:
         self._pool._release(self)
 
+    def shrink(self, nbytes: int) -> None:
+        """Return workspace credit while retaining the storage still in use."""
+        self._pool._shrink(self, nbytes)
+
     def __enter__(self) -> "MultiModalGPUMemoryLease":
         return self
 
@@ -77,7 +81,9 @@ class MultiModalGPUMemoryPool:
         with self._cond:
             return self._available
 
-    def acquire(self, nbytes: int) -> MultiModalGPUMemoryLease:
+    def acquire(
+        self, nbytes: int, *, timeout: float | None = None
+    ) -> MultiModalGPUMemoryLease:
         """Reserve `nbytes`, blocking until that much budget is free.
 
         Raises `ValueError` if `nbytes` exceeds the pool's total capacity,
@@ -92,8 +98,8 @@ class MultiModalGPUMemoryPool:
                 f"--mm-ipc-gpu-memory-gb or reduce the multimodal input size."
             )
         with self._cond:
-            while self._available < nbytes:
-                self._cond.wait()
+            if not self._cond.wait_for(lambda: self._available >= nbytes, timeout):
+                raise TimeoutError("Multimodal GPU memory budget is exhausted")
             self._available -= nbytes
             lease_id = self._next_lease_id
             self._next_lease_id += 1
@@ -107,6 +113,16 @@ class MultiModalGPUMemoryPool:
                 return
             self._outstanding.discard(lease.lease_id)
             self._available += lease.nbytes
+            self._cond.notify_all()
+
+    def _shrink(self, lease: MultiModalGPUMemoryLease, nbytes: int) -> None:
+        with self._cond:
+            if lease.lease_id not in self._outstanding:
+                raise RuntimeError("Cannot shrink a released GPU memory lease")
+            if not 0 <= nbytes <= lease.nbytes:
+                raise ValueError("GPU memory lease can only shrink")
+            self._available += lease.nbytes - nbytes
+            lease.nbytes = nbytes
             self._cond.notify_all()
 
 

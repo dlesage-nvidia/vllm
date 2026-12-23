@@ -28,7 +28,7 @@ from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.model_executor.models.parakeet import ParakeetExtractor
-from vllm.multimodal.inputs import AudioItem
+from vllm.multimodal.inputs import VIDEO_CUDA_IPC_FIELD, AudioItem, CudaIpcTensor
 from vllm.multimodal.processing.context import is_profiling_media
 from vllm.multimodal.processing.processor import PromptUpdateDetails, cached_encode
 from vllm.multimodal.video_prune.evs import compute_retained_tokens_count
@@ -152,6 +152,8 @@ def cvcuda_bicubic_resize(
     size: tuple[int, int],
     device: torch.device,
     max_chunk_bytes: int = 256 * 1024 * 1024,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """GPU counterpart of `_bicubic_resize_and_normalize` with
     `do_cpu_normalize=False`.
@@ -161,11 +163,23 @@ def cvcuda_bicubic_resize(
     normalization stay with the model's input norm. Frames are uploaded in
     chunks of at most *max_chunk_bytes*, from host memory on a separate stream,
     so the caller waits for the copy but not for work queued on the current
-    stream. The resize is queued on the current stream, after the upload.
+    stream. The resize is queued on the current stream, after the upload, into
+    an optional caller-owned contiguous destination.
     """
     import cvcuda
 
     torch_stream = torch.cuda.current_stream(device)
+    num_frames, height, width, _ = frames.shape
+    output_shape = (num_frames, 3, *size)
+    if out is None:
+        out = torch.empty(output_shape, dtype=torch.uint8, device=device)
+    elif (
+        out.shape != output_shape
+        or out.device != torch_stream.device
+        or out.dtype != torch.uint8
+        or not out.is_contiguous()
+    ):
+        raise ValueError("Invalid CV-CUDA resize destination")
     stream = cvcuda.as_stream(torch_stream)
     # CUDA Array Interface v3 numbers the legacy default stream 1.
     stream_id = torch_stream.cuda_stream or 1
@@ -189,8 +203,6 @@ def cvcuda_bicubic_resize(
         )
         _cvcuda_scratch_reserved.add(torch_stream.device_index)
 
-    num_frames, height, width, _ = frames.shape
-    out = torch.empty((num_frames, 3, *size), dtype=torch.uint8, device=device)
     upload = (
         _upload_stream(torch_stream.device_index)
         if frames.device.type == "cpu"
@@ -1193,13 +1205,13 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
             for video in videos
         ]
 
-    def _video_frame_size(self, video: npt.NDArray) -> tuple[int, int]:
+    def get_video_frame_size(self, orig_h: int, orig_w: int) -> tuple[int, int]:
         """Target (height, width) of the frames, as in `video_to_pixel_values`."""
         if self.video_target_num_patches is None:
             return self.image_size, self.image_size
         width, height, _ = get_video_target_size_and_feature_size(
-            orig_w=video.shape[2],
-            orig_h=video.shape[1],
+            orig_w=orig_w,
+            orig_h=orig_h,
             target_patches=self.video_target_num_patches,
             maintain_aspect_ratio=self.video_maintain_aspect_ratio,
             patch_size=self.config.patch_size,
@@ -1210,7 +1222,7 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
     def _preprocess_video(
         self,
         text: list[str],
-        videos: list[tuple[npt.NDArray, dict[str, Any]]],
+        videos: list[tuple[npt.NDArray | CudaIpcTensor, dict[str, Any]]],
     ) -> tuple[list[str], dict[str, Any]]:
         if len(videos) == 0 or not self.supports_video:
             return text, {}
@@ -1218,12 +1230,29 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         videos_lst = [v[0] for v in videos]
         video_metadata_lst = [v[1] for v in videos]
 
-        if self.device_resize:
+        pixel_values_lst_video: list[torch.Tensor] | list[CudaIpcTensor]
+        if any(isinstance(video, CudaIpcTensor) for video in videos_lst):
+            ticket = videos_lst[0]
+            if (
+                len(videos_lst) != 1
+                or not isinstance(ticket, CudaIpcTensor)
+                or not self.device_resize
+                or len(ticket.shape) != 4
+                or ticket.shape[1] != 3
+            ):
+                raise ValueError("CUDA IPC requires one resized RGB video")
+            pixel_values_lst_video = [ticket]
+            frame_sizes = [(ticket.shape[2], ticket.shape[3])]
+            pixels_key = VIDEO_CUDA_IPC_FIELD
+        elif self.device_resize:
             # The model resizes the decoded frames on its device.
             pixel_values_lst_video = [
                 torch.from_numpy(np.ascontiguousarray(video)) for video in videos_lst
             ]
-            frame_sizes = [self._video_frame_size(video) for video in videos_lst]
+            frame_sizes = [
+                self.get_video_frame_size(*video.shape[1:3]) for video in videos_lst
+            ]
+            pixels_key = "pixel_values_raw_video"
         else:
             pixel_values_lst_video = self._videos_to_pixel_values_lst(
                 videos_lst,
@@ -1232,6 +1261,7 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
             frame_sizes = [
                 (pv.shape[-2], pv.shape[-1]) for pv in pixel_values_lst_video
             ]
+            pixels_key = "pixel_values_flat_video"
 
         # We use frame duration in milliseconds (as integer) to ensure
         # we have consistent timestamps calculation. At preprocessing
@@ -1245,15 +1275,12 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         frames_indices_lst = [
             metadata["frames_indices"] for metadata in video_metadata_lst
         ]
-        video_num_patches = torch.tensor([len(item) for item in pixel_values_lst_video])
+        video_num_patches = torch.tensor(
+            [item.shape[0] for item in pixel_values_lst_video]
+        )
 
         # One tensor per video: videos that keep their aspect ratio can differ
         # in frame size. Normalization is already fused into the resize above.
-        pixels_key = (
-            "pixel_values_raw_video"
-            if self.device_resize
-            else "pixel_values_flat_video"
-        )
         video_inputs: dict[str, Any] = {
             pixels_key: pixel_values_lst_video,
             "video_frame_sizes": torch.tensor(frame_sizes),
@@ -1356,8 +1383,8 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         self,
         text: str | list[str] | None = None,
         images: Image.Image | list[Image.Image] | None = None,
-        videos: tuple[npt.NDArray, dict[str, Any]]
-        | list[tuple[npt.NDArray, dict[str, Any]]]
+        videos: tuple[npt.NDArray | CudaIpcTensor, dict[str, Any]]
+        | list[tuple[npt.NDArray | CudaIpcTensor, dict[str, Any]]]
         | None = None,
         audios: AudioItem | list[AudioItem] | None = None,
         *,
@@ -1403,7 +1430,11 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         # Videos of different sizes can't be stacked: bypass BatchFeature.
         video_pixels = {
             key: combined_inputs.pop(key)
-            for key in ("pixel_values_raw_video", "pixel_values_flat_video")
+            for key in (
+                "pixel_values_raw_video",
+                "pixel_values_flat_video",
+                VIDEO_CUDA_IPC_FIELD,
+            )
             if key in combined_inputs
         }
 

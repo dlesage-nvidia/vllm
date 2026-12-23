@@ -10,8 +10,9 @@
 import math
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
-from functools import cached_property
+from functools import cached_property, partial
 from io import BytesIO
+from pathlib import Path
 from typing import Annotated, Literal, TypeAlias, TypedDict, cast
 
 import torch
@@ -55,9 +56,12 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cuda_ipc import CudaIpcConsumer
 from vllm.multimodal.inputs import (
+    VIDEO_CUDA_IPC_FIELD,
     AudioItem,
     BatchedTensorInputs,
+    CudaIpcTensor,
     MultiModalFieldConfig,
     MultiModalKwargsItems,
     VideoItem,
@@ -415,6 +419,9 @@ class NanoNemotronVLMultiModalProcessor(
             pixel_values_raw_video=MultiModalFieldConfig.batched(
                 "video", keep_on_cpu=True
             ),
+            pixel_values_ipc_video=MultiModalFieldConfig.batched(
+                "video", keep_on_cpu=True
+            ),
             video_frame_sizes=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
             video_num_patches=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
             frames_indices=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
@@ -464,7 +471,9 @@ class NanoNemotronVLMultiModalProcessor(
             image_num_patches = image_num_patches.tolist()
         elif "image_embeds" in out_mm_data:
             # to compute num_patches (similar to Qwen2-VL)
-            image_num_patches = [None] * len(out_mm_data["image_embeds"])
+            image_embeds = out_mm_data["image_embeds"]
+            assert not isinstance(image_embeds, CudaIpcTensor)
+            image_num_patches = [None] * len(image_embeds)
         else:
             image_num_patches = []
 
@@ -527,7 +536,14 @@ class NanoNemotronVLMultiModalProcessor(
             downsample_ratio = hf_processor.config.downsample_ratio
             target_patches = hf_processor.video_target_num_patches
 
-            if target_patches is not None and video is not None and video.shape[0] > 0:
+            if isinstance(video, CudaIpcTensor):
+                height, width = video.shape[-2:]
+                feature_size = int((height // patch_size) * downsample_ratio) * int(
+                    (width // patch_size) * downsample_ratio
+                )
+            elif (
+                target_patches is not None and video is not None and video.shape[0] > 0
+            ):
                 orig_h, orig_w = video.shape[1], video.shape[2]
                 _, _, feature_size = get_video_target_size_and_feature_size(
                     orig_w=orig_w,
@@ -1594,7 +1610,51 @@ class NemotronH_Nano_VL_V2(
 
         return modalities
 
+    @cached_property
+    def _cuda_ipc_consumer(self) -> CudaIpcConsumer:
+        config = self.model_config.get_multimodal_config()
+        if config.frontend_cuda_ipc_dir is None:
+            raise RuntimeError("Frontend CUDA IPC is not enabled for this server")
+        return CudaIpcConsumer(Path(config.frontend_cuda_ipc_dir))
+
+    def _embed_ipc_video(
+        self, refs: object, kwargs: Mapping[str, object]
+    ) -> tuple[torch.Tensor, ...]:
+        if (
+            not isinstance(refs, list)
+            or not refs
+            or not all(isinstance(ref, CudaIpcTensor) for ref in refs)
+        ):
+            raise ValueError("Invalid frontend CUDA IPC video batch")
+
+        def embed(
+            pixels: torch.Tensor, item_kwargs: Mapping[str, object]
+        ) -> torch.Tensor:
+            (embedding,) = self.embed_multimodal(
+                **item_kwargs, pixel_values_flat_video=pixels
+            )
+            return embedding
+
+        embeddings = []
+        for index, ref in enumerate(refs):
+            item_kwargs = (
+                kwargs
+                if len(refs) == 1
+                else {
+                    key: cast(Sequence, value)[index : index + 1]
+                    for key, value in kwargs.items()
+                }
+            )
+            embeddings.append(
+                self._cuda_ipc_consumer.consume(
+                    ref, partial(embed, item_kwargs=item_kwargs)
+                )
+            )
+        return tuple(embeddings)
+
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
+        if (refs := kwargs.pop(VIDEO_CUDA_IPC_FIELD, None)) is not None:
+            return self._embed_ipc_video(refs, kwargs)
         sizes = kwargs.get("video_frame_sizes")
         if isinstance(sizes, torch.Tensor) and len(sizes.unique(dim=0)) > 1:
             # Videos of different frame sizes cannot share one frame tensor:

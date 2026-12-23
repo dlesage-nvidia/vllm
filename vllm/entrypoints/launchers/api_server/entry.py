@@ -9,7 +9,7 @@ import socket
 import tempfile
 from argparse import Namespace
 from collections.abc import AsyncGenerator, MutableSequence
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from typing import Any
 
 import vllm.envs as envs
@@ -83,14 +83,16 @@ async def build_async_engine_client_from_engine_args(
 
     from vllm.v1.engine.async_llm import AsyncLLM
 
-    async_llm: AsyncLLM | None = None
-
     # Don't mutate the input client_config
     client_config = dict(client_config) if client_config else {}
     client_count = client_config.pop("client_count", 1)
     client_index = client_config.pop("client_index", 0)
+    if ipc_dir := client_config.pop("frontend_cuda_ipc_dir", None):
+        from vllm.multimodal.cuda_ipc import configure_serving_cuda_ipc
 
-    try:
+        configure_serving_cuda_ipc(vllm_config, ipc_dir)
+
+    with ExitStack() as serving_resources:
         async_llm = AsyncLLM.from_vllm_config(
             vllm_config=vllm_config,
             usage_context=usage_context,
@@ -101,14 +103,23 @@ async def build_async_engine_client_from_engine_args(
             client_count=client_count,
             client_index=client_index,
         )
-
-        # Don't keep the dummy data in memory
         assert async_llm is not None
-        await async_llm.reset_mm_cache()
+        try:
+            # Don't keep the dummy data in memory
+            await async_llm.reset_mm_cache()
+            if ipc_dir:
+                from vllm.multimodal.video_decoders.pynvvideocodec import (
+                    frontend_pynv_cuda_ipc,
+                )
 
-        yield async_llm
-    finally:
-        if async_llm:
+                mm_processor = async_llm.renderer.mm_processor
+                assert mm_processor is not None
+                processor = mm_processor.info.get_hf_processor()
+                serving_resources.enter_context(
+                    frontend_pynv_cuda_ipc(ipc_dir, processor.get_video_frame_size)
+                )
+            yield async_llm
+        finally:
             async_llm.shutdown(timeout=vllm_config.shutdown_timeout)
 
 

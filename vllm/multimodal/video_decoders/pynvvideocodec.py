@@ -4,10 +4,12 @@
 import os
 import tempfile
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from functools import lru_cache
+from pathlib import Path
 from time import monotonic_ns
-from typing import Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -25,7 +27,42 @@ from .base import (
 from .partition_scheduler import DecodePartitionScheduler
 from .partitions import DecodePartition, plan_decode_partitions
 
+if TYPE_CHECKING:
+    import torch
+
+    from vllm.multimodal.cuda_ipc import CudaIpcProducer
+    from vllm.multimodal.inputs import CudaIpcTensor
+
 logger = init_logger(__name__)
+
+
+class FrontendVideoIpc(NamedTuple):
+    producer: "CudaIpcProducer"
+    frame_size: Callable[[int, int], tuple[int, int]]
+
+
+_frontend_ipc: FrontendVideoIpc | None = None
+
+
+@contextmanager
+def frontend_pynv_cuda_ipc(
+    directory: str, frame_size: Callable[[int, int], tuple[int, int]]
+):
+    from vllm.multimodal.cuda_ipc import CudaIpcProducer, CudaIpcServer
+    from vllm.multimodal.gpu_ipc_memory import get_mm_gpu_ipc_pool
+
+    global _frontend_ipc
+    pool = get_mm_gpu_ipc_pool()
+    if pool is None or _frontend_ipc is not None:
+        raise RuntimeError("CUDA IPC requires one initialized frontend pool")
+    producer = CudaIpcProducer(pool)
+    server = CudaIpcServer(Path(directory), producer)
+    _frontend_ipc = FrontendVideoIpc(producer, frame_size)
+    try:
+        yield
+    finally:
+        _frontend_ipc = None
+        server.close()
 
 
 def decode_pynvvideocodec(
@@ -39,7 +76,7 @@ def decode_pynvvideocodec(
     max_height: int | None = None,
     keyframe_sampling: str | None = None,
     parallel_decode: bool = False,
-) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
+) -> tuple["npt.NDArray | CudaIpcTensor", VideoSourceMetadata, list[int], list[int]]:
     arrival_ns = monotonic_ns() if parallel_decode else None
     max_width, max_height = validate_pynvvideocodec_max_dimensions(
         max_width, max_height
@@ -57,6 +94,7 @@ def decode_pynvvideocodec(
         keyframe_sampling=keyframe_sampling,
         max_chunks=slots if parallel_decode else 1,
         arrival_ns=arrival_ns,
+        frontend=_frontend_ipc,
         **sampling_kwargs,
     )
 
@@ -76,7 +114,7 @@ def nvdec_engine_count() -> int:
     import PyNvVideoCodec as nvc
     import torch
 
-    if torch.cuda.device_count() != 1:
+    if torch.accelerator.device_count() != 1:
         raise ValueError("Parallel decode requires one visible CUDA device")
     engines = nvc.GetDecoderCaps(0).get("num_decoder_engines")
     if type(engines) is not int or engines < 1:
@@ -616,8 +654,50 @@ class PyNvVideoCodecVideoBackendMixin:
     ) -> npt.NDArray:
         import torch
 
-        if not frame_idx:
+        def copy_to_host(frames, offset):
+            nonlocal host_frames
+            if host_frames is None:
+                host_frames = torch.empty(
+                    (len(frame_idx), *frames.shape[1:]),
+                    dtype=frames.dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
+            elif tuple(frames.shape[1:]) != tuple(host_frames.shape[1:]):
+                raise ValueError(
+                    "PyNvVideoCodec returned frames with inconsistent shapes"
+                )
+            host_frames[offset : offset + len(frames)].copy_(frames, non_blocking=True)
+
+        valid = cls._decode_batches(
+            file_path,
+            frame_idx,
+            nvc,
+            max_width,
+            max_height,
+            copy_to_host,
+            allow_hevc_trail_n_skip=allow_hevc_trail_n_skip,
+        )
+        if host_frames is None:
             return np.empty((0,), dtype=np.uint8)
+        return host_frames[:valid].numpy()
+
+    @classmethod
+    def _decode_batches(
+        cls,
+        file_path: str,
+        frame_idx: list[int],
+        nvc,
+        max_width: int,
+        max_height: int,
+        consume: Callable[["torch.Tensor", int], None],
+        *,
+        allow_hevc_trail_n_skip: bool = False,
+    ) -> int:
+        import torch
+
+        if not frame_idx:
+            return 0
 
         with cls._borrow_decoder_slot() as decoder_slot:
             stream = decoder_slot.stream
@@ -660,29 +740,18 @@ class PyNvVideoCodecVideoBackendMixin:
                         stream.synchronize()
                         break
                     device_frames = _pynvvc_frames_to_nhwc(torch.stack(torch_frames))
-                    if device_frames.ndim != 4:
-                        raise ValueError(
-                            "PyNvVideoCodec returned frames with unexpected shape "
-                            f"{tuple(device_frames.shape)}"
-                        )
-                    if host_frames is None:
-                        host_frames = torch.empty(
-                            (len(frame_idx), *device_frames.shape[1:]),
-                            dtype=device_frames.dtype,
-                            device="cpu",
-                            pin_memory=True,
-                        )
-                    elif tuple(device_frames.shape[1:]) != tuple(host_frames.shape[1:]):
-                        raise ValueError(
-                            "PyNvVideoCodec returned frames with inconsistent shapes"
-                        )
-
-                    next_count = decoded_count + len(device_frames)
-                    host_frames[decoded_count:next_count].copy_(
-                        device_frames, non_blocking=True
-                    )
-                    stream.synchronize()
-                    decoded_count = next_count
+                    try:
+                        if device_frames.ndim != 4 or len(device_frames) > len(
+                            chunk_indices
+                        ):
+                            raise ValueError(
+                                "PyNvVideoCodec returned frames with unexpected shape "
+                                f"{tuple(device_frames.shape)}"
+                            )
+                        consume(device_frames, decoded_count)
+                    finally:
+                        stream.synchronize()
+                    decoded_count += len(device_frames)
                     del decoded_frames, torch_frames, device_frames
 
                     if decoded_count < start + len(chunk_indices):
@@ -694,9 +763,145 @@ class PyNvVideoCodecVideoBackendMixin:
                         len(frame_idx),
                         decoded_count,
                     )
-                if host_frames is None:
-                    return np.empty((0,), dtype=np.uint8)
-                return host_frames[:decoded_count].numpy()
+                return decoded_count
+
+    @classmethod
+    def _decode_to_frontend_ipc(
+        cls,
+        file_path: str,
+        frame_idx: list[int],
+        nvc,
+        max_width: int,
+        max_height: int,
+        source: PyNvVideoCodecSourceMetadata,
+        frontend: FrontendVideoIpc,
+        max_chunks: int,
+        arrival_ns: int | None,
+    ) -> "CudaIpcTensor":
+        import torch
+
+        from vllm.transformers_utils.processors.nano_nemotron_vl import (
+            _CVCUDA_SCRATCH_BYTES,
+            cvcuda_bicubic_resize,
+        )
+
+        count = len(frame_idx)
+        if not count:
+            raise ValueError("PyNvVideoCodec has no frames to sample")
+        partitions = (
+            plan_decode_partitions(
+                frame_idx,
+                source.key_frame_indices,
+                source.source.total_frames_num,
+                max_chunks,
+            )
+            if arrival_ns is not None
+            else ()
+        )
+        serial = DecodePartition(0, count)
+        batch = min(count, PYNVVIDEOCODEC_DECODE_BATCH_SIZE)
+        decode_frames = max(
+            batch,
+            sum(
+                min(part.stop - part.start, PYNVVIDEOCODEC_DECODE_BATCH_SIZE)
+                for part in partitions
+            ),
+        )
+        size = frontend.frame_size(source.height, source.width)
+        raw_shape = (source.height, source.width, 3)
+        packed_bytes = size[0] * size[1] * 3
+        decode_bytes = decode_frames * source.height * source.width * 3
+        lease = frontend.producer.reserve(
+            (count + batch) * packed_bytes
+            + decode_bytes * _PYNVVC_LEASE_MULTIPLIER
+            + _CVCUDA_SCRATCH_BYTES,
+            timeout=15,
+        )
+        try:
+            device = torch.device("cuda", cls._DEVICE_INDEX)
+            resize_stream = torch.cuda.Stream(device=device)
+            resize_lock = threading.Lock()
+            with torch.cuda.stream(resize_stream):
+                pixels = torch.empty(
+                    (count, 3, *size), device=device, dtype=torch.uint8
+                )
+
+            def decode(partition: DecodePartition, *, allow_skip: bool) -> int:
+                def resize(frames: torch.Tensor, offset: int) -> None:
+                    if frames.shape[1:] != raw_shape or frames.dtype != torch.uint8:
+                        raise ValueError(
+                            "PyNvVideoCodec frame layout disagrees with metadata"
+                        )
+                    start = partition.start + offset
+                    decode_stream = torch.cuda.current_stream(device)
+                    with resize_lock, torch.cuda.stream(resize_stream):
+                        resize_stream.wait_stream(decode_stream)
+                        try:
+                            cvcuda_bicubic_resize(
+                                frames,
+                                size,
+                                device,
+                                out=pixels[start : start + len(frames)],
+                            )
+                        finally:
+                            decode_stream.wait_stream(resize_stream)
+
+                return cls._decode_batches(
+                    file_path,
+                    frame_idx[partition.start : partition.stop],
+                    nvc,
+                    max_width,
+                    max_height,
+                    resize,
+                    allow_hevc_trail_n_skip=allow_skip,
+                )
+
+            def scheduled(parts, work):
+                assert arrival_ns is not None
+                future = _pynv_decoder_pool.partition_scheduler().submit(
+                    parts, work, arrival_ns=arrival_ns
+                )
+                try:
+                    return future.result()
+                finally:
+                    if not future.done():
+                        with suppress(BaseException):
+                            future.result()
+
+            def split(partition: DecodePartition) -> bool:
+                valid = decode(partition, allow_skip=source.allow_hevc_trail_n_skip)
+                return valid == partition.stop - partition.start
+
+            valid = 0
+            if len(partitions) > 1:
+                try:
+                    if scheduled(partitions, split):
+                        valid = count
+                except ValueError:
+                    pass
+                if not valid:
+                    logger.warning(
+                        "Parallel PyNvVideoCodec IPC decode fell back to serial"
+                    )
+            if not valid:
+                if arrival_ns is None:
+                    valid = decode(serial, allow_skip=False)
+                else:
+
+                    def decode_serial(partition: DecodePartition) -> bool:
+                        nonlocal valid
+                        valid = decode(partition, allow_skip=False)
+                        return bool(valid)
+
+                    scheduled((serial,), decode_serial)
+            if not valid:
+                raise ValueError("PyNvVideoCodec decoded no usable frames")
+            torch.cuda.current_stream(device).wait_stream(resize_stream)
+            lease.shrink(pixels.untyped_storage().nbytes())
+            return frontend.producer.publish(pixels[:valid], lease)
+        except BaseException:
+            lease.release()
+            raise
 
     @classmethod
     def _decode_with_host_partitions(
@@ -789,8 +994,11 @@ class PyNvVideoCodecVideoBackendMixin:
         keyframe_sampling: str | None = None,
         max_chunks: int = 1,
         arrival_ns: int | None = None,
+        frontend: FrontendVideoIpc | None = None,
         **kwargs,
-    ) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
+    ) -> tuple[
+        "npt.NDArray | CudaIpcTensor", VideoSourceMetadata, list[int], list[int]
+    ]:
         import PyNvVideoCodec as nvc
 
         from vllm.multimodal.gpu_ipc_memory import get_mm_gpu_ipc_pool
@@ -847,6 +1055,19 @@ class PyNvVideoCodecVideoBackendMixin:
                     source.total_frames_num,
                 )
             charge_sampled_frames(len(frame_idx), gpu_source.width, gpu_source.height)
+            if frontend is not None:
+                frames = cls._decode_to_frontend_ipc(
+                    temp_path,
+                    frame_idx,
+                    nvc,
+                    decoder_max_width,
+                    decoder_max_height,
+                    gpu_source,
+                    frontend,
+                    max_chunks,
+                    arrival_ns,
+                )
+                return frames, source, frame_idx, frame_idx[: frames.shape[0]]
             raw_frame_bytes = len(frame_idx) * gpu_source.height * gpu_source.width * 3
             pool = get_mm_gpu_ipc_pool()
 
