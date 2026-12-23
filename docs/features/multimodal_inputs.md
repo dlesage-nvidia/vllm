@@ -944,7 +944,10 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
   detected NVDEC engine count instead of `hw_decoders`. This count bounds the
   decoder slots per API process and the number of ranges per video. The backend
   groups samples into ranges at keyframe boundaries and keeps the original
-  sample positions and order. Videos without usable split points decode serially.
+  sample positions and order. Each API process assigns free decode slots to the
+  oldest video with ready work, measured from entry to its video frontend.
+  Running chunks are not interrupted. Videos without usable split points decode
+  serially.
 - `keyframe_sampling`: Unset by default, which keeps uniform sampling. Set it
   to `"nearest"` to replace each uniform frame position with the closest
   keyframe, keeping distinct frames in chronological order; if a video has too

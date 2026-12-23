@@ -4,9 +4,9 @@
 import os
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from functools import lru_cache
+from time import monotonic_ns
 from typing import Any, ClassVar, NamedTuple
 
 import numpy as np
@@ -22,7 +22,8 @@ from .base import (
     charge_sampled_frames,
     check_frame_pixel_limit,
 )
-from .partitions import plan_decode_partitions
+from .partition_scheduler import DecodePartitionScheduler
+from .partitions import DecodePartition, plan_decode_partitions
 
 logger = init_logger(__name__)
 
@@ -39,6 +40,7 @@ def decode_pynvvideocodec(
     keyframe_sampling: str | None = None,
     parallel_decode: bool = False,
 ) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
+    arrival_ns = monotonic_ns() if parallel_decode else None
     max_width, max_height = validate_pynvvideocodec_max_dimensions(
         max_width, max_height
     )
@@ -54,6 +56,7 @@ def decode_pynvvideocodec(
         max_height=max_height,
         keyframe_sampling=keyframe_sampling,
         max_chunks=slots if parallel_decode else 1,
+        arrival_ns=arrival_ns,
         **sampling_kwargs,
     )
 
@@ -72,7 +75,7 @@ def nvdec_engine_count() -> int:
     import PyNvVideoCodec as nvc
     import torch
 
-    if torch.accelerator.device_count() != 1:
+    if torch.cuda.device_count() != 1:
         raise ValueError("Parallel decode requires one visible CUDA device")
     engines = nvc.GetDecoderCaps(0).get("num_decoder_engines")
     if type(engines) is not int or engines < 1:
@@ -346,6 +349,15 @@ class _PyNvDecoderPool:
         self.active: int = 0
         self.cond: threading.Condition = threading.Condition()
         self.max_slots: int | None = None
+        self.scheduler: DecodePartitionScheduler | None = None
+
+    def partition_scheduler(self) -> DecodePartitionScheduler:
+        with self.cond:
+            if self.max_slots is None:
+                raise RuntimeError("PyNvVideoCodec decoder slots are not configured")
+            if self.scheduler is None:
+                self.scheduler = DecodePartitionScheduler(self.max_slots)
+            return self.scheduler
 
     def configure(self, hw_decoders: int) -> None:
         with self.cond:
@@ -661,6 +673,7 @@ class PyNvVideoCodecVideoBackendMixin:
         max_height: int,
         source: PyNvVideoCodecSourceMetadata,
         max_chunks: int,
+        arrival_ns: int,
     ) -> npt.NDArray:
         import torch
 
@@ -670,37 +683,54 @@ class PyNvVideoCodecVideoBackendMixin:
             source.source.total_frames_num,
             max_chunks,
         )
-        if len(partitions) < 2:
+        if not partitions:
             return cls._decode_to_pinned_host(path, indices, nvc, max_width, max_height)
+        scheduler = _pynv_decoder_pool.partition_scheduler()
+
+        def complete(parts, decode):
+            future = scheduler.submit(parts, decode, arrival_ns=arrival_ns)
+            try:
+                return future.result()
+            finally:
+                if not future.done():
+                    with suppress(BaseException):
+                        future.result()
+
+        def serial():
+            frames = None
+
+            def decode(_part: DecodePartition) -> bool:
+                nonlocal frames
+                frames = cls._decode_to_pinned_host(
+                    path, indices, nvc, max_width, max_height
+                )
+                return True
+
+            complete((DecodePartition(0, len(indices)),), decode)
+            return frames
+
+        if len(partitions) < 2:
+            return serial()
         output = torch.empty(
             (len(indices), source.height, source.width, 3),
             dtype=torch.uint8,
             device="cpu",
             pin_memory=True,
         )
+        def decode_part(part: DecodePartition) -> bool:
+            frames = cls._decode_to_pinned_host(
+                path, indices[part.start : part.stop], nvc, max_width, max_height,
+                host_frames=output[part.start : part.stop],
+            )
+            return len(frames) == part.stop - part.start
+
         try:
-            with ThreadPoolExecutor(max_workers=len(partitions)) as executor:
-                futures = [
-                    executor.submit(
-                        cls._decode_to_pinned_host,
-                        path,
-                        indices[part.start : part.stop],
-                        nvc,
-                        max_width,
-                        max_height,
-                        host_frames=output[part.start : part.stop],
-                    )
-                    for part in partitions
-                ]
-                if all(
-                    len(future.result()) == part.stop - part.start
-                    for part, future in zip(partitions, futures, strict=True)
-                ):
-                    return output.numpy()
+            if complete(partitions, decode_part):
+                return output.numpy()
         except ValueError:
             pass
         logger.warning("Parallel PyNvVideoCodec decode fell back to serial")
-        return cls._decode_to_pinned_host(path, indices, nvc, max_width, max_height)
+        return serial()
 
     @classmethod
     def decode_frames_pynvvideocodec(
@@ -713,6 +743,7 @@ class PyNvVideoCodecVideoBackendMixin:
         *,
         keyframe_sampling: str | None = None,
         max_chunks: int = 1,
+        arrival_ns: int | None = None,
         **kwargs,
     ) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
         import PyNvVideoCodec as nvc
@@ -769,7 +800,7 @@ class PyNvVideoCodecVideoBackendMixin:
             pool = get_mm_gpu_ipc_pool()
 
             def decode():
-                if max_chunks == 1:
+                if arrival_ns is None:
                     return cls._decode_to_pinned_host(
                         temp_path, frame_idx, nvc, decoder_max_width, decoder_max_height
                     )
@@ -781,6 +812,7 @@ class PyNvVideoCodecVideoBackendMixin:
                     decoder_max_height,
                     gpu_source,
                     max_chunks,
+                    arrival_ns,
                 )
 
             if pool is None or raw_frame_bytes == 0:

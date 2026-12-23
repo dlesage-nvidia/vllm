@@ -77,17 +77,22 @@ def _fresh_decoder_pool():
     old_active = pool.active
     old_cond = pool.cond
     old_max = pool.max_slots
+    old_scheduler = pool.scheduler
     pool.slots = []
     pool.active = 0
     pool.cond = threading.Condition()
     pool.max_slots = None
+    pool.scheduler = None
     try:
         yield pool
     finally:
+        if pool.scheduler is not None:
+            pool.scheduler.close()
         pool.slots = old_slots
         pool.active = old_active
         pool.cond = old_cond
         pool.max_slots = old_max
+        pool.scheduler = old_scheduler
 
 
 @VIDEO_LOADER_REGISTRY.register("test_video_loader_1")
