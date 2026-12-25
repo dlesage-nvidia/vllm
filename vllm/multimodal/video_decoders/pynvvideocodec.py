@@ -24,6 +24,7 @@ from .base import (
     charge_sampled_frames,
     check_frame_pixel_limit,
 )
+from .local_snapshot import LocalVideoSnapshot
 from .partition_scheduler import DecodePartitionScheduler
 from .partitions import DecodePartition, plan_decode_partitions
 
@@ -67,7 +68,7 @@ def frontend_pynv_cuda_ipc(
 
 def decode_pynvvideocodec(
     loader_cls,
-    data: bytes,
+    data: bytes | LocalVideoSnapshot,
     target: VideoTargetMetadata,
     sampling_kwargs: dict,
     *,
@@ -107,6 +108,7 @@ class PyNvVideoCodecSourceMetadata(NamedTuple):
     height: int
     key_frame_indices: tuple[int, ...] = ()
     allow_hevc_trail_n_skip: bool = False
+    verified_header_source: str | None = None
 
 
 @lru_cache
@@ -295,6 +297,8 @@ class PyNvVideoCodecDecoderSlot:
         self.stream = stream
         self.decoder = None
         self.source_path: str | None = None
+        self.requested_scan = True
+        self.checked_hevc = False
         self.max_width = 0
         self.max_height = 0
 
@@ -333,12 +337,13 @@ class PyNvVideoCodecDecoderSlot:
         max_width: int,
         max_height: int,
         check_hevc_trail_n: bool,
+        request_scan: bool,
     ) -> None:
         decoder = nvc.SimpleDecoder(
             file_path,
             output_color_type=nvc.OutputColorType.RGB,
             use_device_memory=True,
-            need_scanned_stream_metadata=True,
+            need_scanned_stream_metadata=request_scan,
             gpu_id=device_index,
             cuda_stream=self.stream.cuda_stream,
             decoder_cache_size=PYNVVIDEOCODEC_DECODER_CACHE_SIZE,
@@ -348,6 +353,8 @@ class PyNvVideoCodecDecoderSlot:
         )
         self.decoder = decoder
         self.source_path = file_path
+        self.requested_scan = request_scan
+        self.checked_hevc = check_hevc_trail_n
         self.max_width = max_width
         self.max_height = max_height
 
@@ -360,6 +367,7 @@ class PyNvVideoCodecDecoderSlot:
         max_height: int,
         *,
         check_hevc_trail_n: bool = False,
+        request_scan: bool = True,
     ):
         def construct():
             self._construct(
@@ -369,11 +377,16 @@ class PyNvVideoCodecDecoderSlot:
                 max_width,
                 max_height,
                 check_hevc_trail_n,
+                request_scan,
             )
 
         if self.decoder is None:
             construct()
-        elif self.source_path != file_path:
+        elif (
+            self.source_path is not file_path
+            or (request_scan and not self.requested_scan)
+            or (check_hevc_trail_n and not self.checked_hevc)
+        ):
             if max_width > self.max_width or max_height > self.max_height:
                 self.reset()
                 construct()
@@ -381,9 +394,16 @@ class PyNvVideoCodecDecoderSlot:
                 try:
                     self.decoder.reconfigure_decoder(
                         file_path,
+                        **(
+                            {"need_scanned_stream_metadata": request_scan}
+                            if hasattr(self.decoder, "has_guarded_header_index")
+                            else {}
+                        ),
                         **({"check_hevc_trail_n": True} if check_hevc_trail_n else {}),
                     )
                     self.source_path = file_path
+                    self.requested_scan = request_scan
+                    self.checked_hevc = check_hevc_trail_n
                 except Exception:
                     # reconfigure unsupported/unsafe for this source -> rebuild.
                     self.reset()
@@ -516,14 +536,27 @@ class PyNvVideoCodecVideoBackendMixin:
         max_height: int | None = None,
     ) -> tuple[int, int]:
         demuxer = nvc.CreateDemuxer(file_path)
-        width = demuxer.Width()
-        height = demuxer.Height()
-        caps = _get_decoder_caps(
+        return cls._validate_format_caps(
             nvc,
-            cls._DEVICE_INDEX,
+            demuxer.Width(),
+            demuxer.Height(),
             demuxer.GetNvCodecId(),
             demuxer.ChromaFormat(),
             demuxer.BitDepth(),
+            max_width,
+            max_height,
+        )
+
+    @classmethod
+    def _validate_format_caps(
+        cls, nvc, width, height, codec, chroma, depth, max_width, max_height
+    ):
+        caps = _get_decoder_caps(
+            nvc,
+            cls._DEVICE_INDEX,
+            codec,
+            chroma,
+            depth,
         )
         width_min = int(caps["width_min"])
         width_max = int(caps["width_max"])
@@ -693,22 +726,41 @@ class PyNvVideoCodecVideoBackendMixin:
         consume: Callable[["torch.Tensor", int], None],
         *,
         allow_hevc_trail_n_skip: bool = False,
+        planned_source: PyNvVideoCodecSourceMetadata | None = None,
     ) -> int:
         import torch
 
         if not frame_idx:
             return 0
 
+        expected_header = None
+        if (
+            allow_hevc_trail_n_skip
+            and planned_source is not None
+            and planned_source.verified_header_source is file_path
+        ):
+            expected_header = (
+                planned_source.source.total_frames_num,
+                planned_source.width,
+                planned_source.height,
+            )
+
         with cls._borrow_decoder_slot() as decoder_slot:
             stream = decoder_slot.stream
             with cls._torch_stream_context(stream):
-                decoder = decoder_slot.get_decoder(
-                    file_path,
-                    nvc,
-                    device_index=cls._DEVICE_INDEX,
-                    max_width=max_width,
-                    max_height=max_height,
-                )
+                try:
+                    decoder = decoder_slot.get_decoder(
+                        file_path,
+                        nvc,
+                        device_index=cls._DEVICE_INDEX,
+                        max_width=max_width,
+                        max_height=max_height,
+                        request_scan=expected_header is None,
+                    )
+                except Exception as exc:
+                    if expected_header is None:
+                        raise
+                    raise ValueError("Cannot open indexed worker") from exc
                 decoded_count = 0
                 decode_kwargs = (
                     {"allow_hevc_trail_n_skip": True} if allow_hevc_trail_n_skip else {}
@@ -719,11 +771,18 @@ class PyNvVideoCodecVideoBackendMixin:
                     ]
                     invalid_video = False
                     try:
-                        decoded_frames = decoder.get_batch_frames_by_index(
-                            chunk_indices, **decode_kwargs
-                        )
+                        if expected_header is not None:
+                            decoded_frames = decoder._get_verified_index_batch(
+                                chunk_indices, expected_header
+                            )
+                        else:
+                            decoded_frames = decoder.get_batch_frames_by_index(
+                                chunk_indices, **decode_kwargs
+                            )
                     except Exception as exc:
                         decoder = None
+                        if expected_header is not None:
+                            raise ValueError("Indexed worker batch failed") from exc
                         if not isinstance(
                             exc,
                             _pynvvideocodec_exception_types(nvc) + (IndexError,),
@@ -854,6 +913,7 @@ class PyNvVideoCodecVideoBackendMixin:
                     max_height,
                     resize,
                     allow_hevc_trail_n_skip=allow_skip,
+                    planned_source=source,
                 )
 
             def scheduled(parts, work):
@@ -986,7 +1046,7 @@ class PyNvVideoCodecVideoBackendMixin:
     def decode_frames_pynvvideocodec(
         cls,
         loader_cls,
-        data: bytes,
+        data: bytes | LocalVideoSnapshot,
         target: VideoTargetMetadata,
         max_width: int | None = None,
         max_height: int | None = None,
@@ -1003,18 +1063,77 @@ class PyNvVideoCodecVideoBackendMixin:
 
         from vllm.multimodal.gpu_ipc_memory import get_mm_gpu_ipc_pool
 
-        temp_fd, temp_path = tempfile.mkstemp(suffix=".mp4")
+        hevc_mode = os.environ.get("VLLM_PYNVVC_HEVC_TRAIL_N", "off")
+        prepared = dimensions = None
+        if isinstance(data, LocalVideoSnapshot):
+            module = None
+            if (
+                frontend is not None
+                and arrival_ns is not None
+                and max_chunks > 1
+                and hevc_mode == "1"
+                and hasattr(nvc.SimpleDecoder, "_get_verified_index_batch")
+            ):
+                try:
+                    import _capture_plan as module
+                except ModuleNotFoundError as exc:
+                    if exc.name != "_capture_plan":
+                        raise
+            if module is None:
+                data = data.stock_bytes()
+            else:
+
+                def check_caps(width, height, codec, chroma, depth):
+                    nonlocal dimensions
+                    dimensions = cls._validate_format_caps(
+                        nvc,
+                        width,
+                        height,
+                        nvc.cudaVideoCodec(codec),
+                        nvc.cudaVideoChromaFormat(chroma),
+                        depth,
+                        max_width,
+                        max_height,
+                    )
+
+                with cls._borrow_decoder_slot():
+                    temp_path, fields = data.capture(module, check_caps)
+                if fields is None:
+                    dimensions = None
+                if fields is not None:
+                    width, height, count, fps, duration, keys, eligible, verified = (
+                        fields
+                    )
+                    if dimensions is None or min(width, height, count) <= 0:
+                        raise ValueError("Invalid or unsupported video file.")
+                    prepared = PyNvVideoCodecSourceMetadata(
+                        VideoSourceMetadata(
+                            count, fps, duration or (count / fps if fps > 0 else 0.0)
+                        ),
+                        width,
+                        height,
+                        tuple(keys),
+                        eligible,
+                        temp_path if eligible and verified else None,
+                    )
+        snapshot = isinstance(data, LocalVideoSnapshot)
+        if not snapshot:
+            temp_fd, temp_path = tempfile.mkstemp(suffix=".mp4")
         try:
-            with os.fdopen(temp_fd, "wb") as temp_file:
-                temp_file.write(data)
+            if isinstance(data, bytes):
+                with os.fdopen(temp_fd, "wb") as temp_file:
+                    temp_file.write(data)
 
             invalid_video = False
             try:
-                decoder_max_width, decoder_max_height = cls._validate_decoder_caps(
-                    temp_path,
-                    nvc,
-                    max_width=max_width,
-                    max_height=max_height,
+                decoder_max_width, decoder_max_height = (
+                    dimensions
+                    or cls._validate_decoder_caps(
+                        temp_path,
+                        nvc,
+                        max_width=max_width,
+                        max_height=max_height,
+                    )
                 )
             except Exception as exc:
                 if not isinstance(exc, _pynvvideocodec_exception_types(nvc)):
@@ -1024,8 +1143,7 @@ class PyNvVideoCodecVideoBackendMixin:
                 raise ValueError("Invalid or unsupported video file.")
 
             try:
-                hevc_mode = os.environ.get("VLLM_PYNVVC_HEVC_TRAIL_N", "off")
-                gpu_source = cls._read_source_metadata(
+                gpu_source = prepared or cls._read_source_metadata(
                     temp_path,
                     nvc,
                     decoder_max_width,
@@ -1094,8 +1212,9 @@ class PyNvVideoCodecVideoBackendMixin:
                 with pool.acquire(lease_bytes):
                     frames = decode()
         finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temp_path)
+            if not snapshot:
+                with suppress(FileNotFoundError):
+                    os.unlink(temp_path)
 
         valid_frame_indices = frame_idx[: int(frames.shape[0])]
         return frames, source, frame_idx, valid_frame_indices

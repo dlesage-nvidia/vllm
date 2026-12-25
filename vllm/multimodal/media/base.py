@@ -98,7 +98,7 @@ class MediaWithBytes(Generic[_T]):
     """
 
     media: _T
-    original_bytes: bytes = field(repr=False)
+    original_bytes: bytes | memoryview = field(repr=False)
     io_config: dict[str, Any] | None = None
     """Decode settings that altered the media relative to `original_bytes`
     (e.g. `image_mode` conversion), so they participate in cache hashing."""
@@ -116,7 +116,22 @@ class MediaWithBytes(Generic[_T]):
         return cast(Any, self.media)[index]
 
     def __getstate__(self):
-        return self.__dict__.copy()
+        state = self.__dict__.copy()
+        if isinstance(self.original_bytes, memoryview):
+            encoded = self.original_bytes.tobytes()
+            state["original_bytes"] = encoded
+            media = self.media
+            if (
+                isinstance(media, tuple)
+                and len(media) == 2
+                and isinstance(media[1], dict)
+                and media[1].get("original_video_bytes") is self.original_bytes
+            ):
+                state["media"] = (
+                    media[0],
+                    {**media[1], "original_video_bytes": encoded},
+                )
+        return state
 
     def __setstate__(self, state: dict[str, Any]):
         self.__dict__.update(state)

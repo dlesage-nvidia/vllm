@@ -18,6 +18,7 @@ from vllm.multimodal.video_decoders import (
     decode_video,
     resolve_video_backend_kwargs,
 )
+from vllm.multimodal.video_decoders.local_snapshot import LocalVideoSnapshot
 from vllm.utils.import_utils import PlaceholderModule
 from vllm.utils.registry import ExtensionManager
 
@@ -308,6 +309,21 @@ class VideoBackend(VideoLoader):
             CPU `np.ndarray` unless TorchCodec decodes on `device="cuda"`.
 
         """
+        return cls._load_video(
+            data, num_frames, fps, max_duration, frame_recovery, backend, **kwargs
+        )
+
+    @classmethod
+    def _load_video(
+        cls,
+        data: bytes | LocalVideoSnapshot,
+        num_frames: int,
+        fps: int,
+        max_duration: int,
+        frame_recovery: bool,
+        backend: VideoDecoderBackend,
+        **kwargs: Any,
+    ) -> tuple[DecodedFrames, dict[str, Any]]:
         target = VideoTargetMetadata(
             num_frames=num_frames, fps=fps, max_duration=max_duration
         )
@@ -352,7 +368,7 @@ class PyNvVideoCodecVideoBackend(VideoBackend):
     @classmethod
     def load_bytes(
         cls,
-        data: bytes,
+        data: bytes | LocalVideoSnapshot,
         num_frames: int = -1,
         fps: int = -1,
         max_duration: int = 300,
@@ -360,7 +376,7 @@ class PyNvVideoCodecVideoBackend(VideoBackend):
         **kwargs,
     ) -> tuple[npt.NDArray, dict[str, Any]]:
         kwargs.pop("backend", None)
-        return super().load_bytes(
+        return cls._load_video(
             data,
             num_frames=num_frames,
             fps=fps,
@@ -1478,7 +1494,7 @@ class NemotronVLVideoBackend(VideoBackend):
     @classmethod
     def load_bytes(
         cls,
-        data: bytes,
+        data: bytes | LocalVideoSnapshot,
         num_frames: int = -1,
         fps: int = -1,
         max_duration: int = 300,
@@ -1487,7 +1503,7 @@ class NemotronVLVideoBackend(VideoBackend):
         backend: VideoDecoderBackend = "opencv",
         **kwargs,
     ) -> tuple[npt.NDArray, dict[str, Any]]:
-        frames, metadata = super().load_bytes(
+        frames, metadata = cls._load_video(
             data,
             num_frames=num_frames,
             fps=fps,
@@ -1498,7 +1514,9 @@ class NemotronVLVideoBackend(VideoBackend):
         )
 
         metadata = dict(metadata)
-        metadata["original_video_bytes"] = data
+        metadata["original_video_bytes"] = (
+            data.encoded if isinstance(data, LocalVideoSnapshot) else data
+        )
 
         return frames, metadata
 

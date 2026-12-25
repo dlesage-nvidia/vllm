@@ -1,0 +1,92 @@
+--- a/FFmpegDemuxer.h
++++ b/FFmpegDemuxer.h
+@@ -772,7 +772,7 @@
+      void ParseMP4StssKeyFrames(const char* filePath) {
+         mp4StssKeyFrameIndices.clear();
+         if (!filePath || !filePath[0]) return;
+-        FILE* f = fopen(filePath, "rb");
++        FILE* f = open_table_file(filePath);
+         if (!f) return;
+         fseek(f, 0, SEEK_END);
+         long flen = ftell(f);
+@@ -1900,6 +1900,8 @@
+     *   @param  fmtc - Pointer to AVFormatContext allocated inside avformat_open_input()
+     */
+     FFmpegDemuxer(AVFormatContext *fmtc, int64_t timeScale = 1000 /*Hz*/, bool checkHevcTrailN = false) : fmtc(fmtc) {
++        if(active && fmtc) avioc=fmtc->pb;
++        try {
+         if (!fmtc) {
+             throw std::runtime_error("No AVFormatContext provided");
+         }
+@@ -2136,6 +2138,7 @@
+             if (fmtc->url && fmtc->url[0] != '\0') ParseMP4StssKeyFrames(fmtc->url);
+             ParseMP4PresentationFramePts(fmtc->url, checkHevcTrailN && bMp4HEVC);
+         }
++        } catch (...) { release_resources(); throw; }
+     }
+ 
+ 
+@@ -2236,6 +2239,27 @@
+     *   @return Pointer to AVFormatContext
+     */
+      AVFormatContext *CreateFormatContext(const char *szFilePath) {
++        if (active) {
++            insist(szFilePath==active->spool.copy.path,"wrong scanner source");
++            auto* data=static_cast<uint8_t*>(av_malloc(32768));
++            insist(data!=nullptr,"AVIO scratch");
++            auto* io=avio_alloc_context(data,32768,0,active,
++                [](void* raw,uint8_t* buf,int size)->int { try {auto count=static_cast<Cursor*>(raw)->read(buf,size);return count?int(count):AVERROR_EOF;} catch (...) {return AVERROR(EIO);} },nullptr,
++                [](void* raw,int64_t offset,int origin)->int64_t {auto* cursor=static_cast<Cursor*>(raw);if(origin==AVSEEK_SIZE)return cursor->spool.copy.before.st_size;
++                    auto pos=cursor->seek(offset,origin & ~AVSEEK_FORCE);return pos<0?AVERROR(EINVAL):pos;});
++            if (!io) {av_free(data);throw std::bad_alloc();}
++            auto free_io=[](AVIOContext* value) {av_freep(&value->buffer);avio_context_free(&value);};
++            std::unique_ptr<AVIOContext,decltype(free_io)> guard(io,free_io);
++            auto* ctx=avformat_alloc_context();
++            if (!ctx) throw std::bad_alloc();
++            ctx->pb=io;
++            ctx->flags|=AVFMT_FLAG_CUSTOM_IO;
++            const int status=avformat_open_input(&ctx,szFilePath,nullptr,nullptr);
++            if (status<0) throw std::runtime_error("unsupported input");
++            guard.release();
++            return ctx;
++        }
++
+         avformat_network_init();
+ 
+         AVFormatContext* ctx = NULL;
+@@ -2257,7 +2281,9 @@
+             avioc = fmtc->pb;
+             pyStreamProvider = pProvider;
+         }
+-    ~FFmpegDemuxer() {
++    ~FFmpegDemuxer() { release_resources(); }
++private:
++    void release_resources() noexcept {
+ 
+         if (!fmtc) {
+             // Should we throw error from destructor??
+@@ -2278,7 +2304,7 @@
+         avformat_close_input(&fmtc);
+         if (avioc) {
+             av_freep(&avioc->buffer);
+-            av_freep(&avioc);
++            avio_context_free(&avioc);
+         }
+ 
+         if (pDataWithHeader) {
+@@ -2289,6 +2315,7 @@
+             av_free(pDataWithExtradata);
+         }
+     }
++public:
+     AVFormatContext* GetAVFormatContext() {
+         return fmtc;
+     }
+@@ -2397,6 +2424,7 @@
+             mp4PresentationToDecodeSampleIndex.size() == frames && !mp4StssKeyFrameIndices.empty();
+     }
+ 
++    bool HasGuardCandidate() const { return hevcTrailNSampleCount != 0; }
+     bool HasGuardedHeaderIndex() const
+     {
+         const auto& scan = scannedStreamMetadata;

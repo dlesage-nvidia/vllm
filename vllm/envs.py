@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     VLLM_MAX_IMAGE_PIXELS: int = 178_956_970
     VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES: int = 715_827_880
     VLLM_MAX_MEDIA_PREPROCESSING_BYTES: int = 715_827_880
+    VLLM_PYNVVC_LOCAL_FILE_SNAPSHOT: bool = False
     VLLM_VIDEO_LOADER_BACKEND: str = "opencv"
     VLLM_MEDIA_CONNECTOR: str = "http"
     VLLM_TARGET_DEVICE: str = "cuda"
@@ -1077,6 +1078,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB": lambda: int(
         os.getenv("VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB", "256")
+    ),
+    "VLLM_PYNVVC_LOCAL_FILE_SNAPSHOT": lambda: (
+        os.getenv("VLLM_PYNVVC_LOCAL_FILE_SNAPSHOT", "0") == "1"
     ),
     # Backend for Video IO — selects the frame-sampling algorithm.
     # - "opencv": uniform sampling.
@@ -2606,6 +2610,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES",
         "VLLM_MAX_MEDIA_PREPROCESSING_BYTES",
         "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB",
+        "VLLM_PYNVVC_LOCAL_FILE_SNAPSHOT",
         "VLLM_VIDEO_LOADER_BACKEND",
         "VLLM_MEDIA_CONNECTOR",
         "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME",

@@ -15,6 +15,7 @@ from .base import (
     charging_sampled_frames,
     check_frame_pixel_limit,
 )
+from .local_snapshot import LocalVideoSnapshot
 
 VideoDecoderBackend = Literal["opencv", "torchcodec", "pynvvideocodec", "deepstream"]
 
@@ -86,7 +87,7 @@ def resolve_video_backend_kwargs(
 def decode_video(
     backend: str,
     loader_cls,
-    data: bytes,
+    data: bytes | LocalVideoSnapshot,
     target: VideoTargetMetadata,
     sampling_kwargs: dict[str, Any],
     backend_kwargs: dict[str, Any],
@@ -95,6 +96,8 @@ def decode_video(
 ):
     """Decode a sampled video, importing only the selected backend."""
     _get_backend_option_defaults(backend)
+    if isinstance(data, LocalVideoSnapshot) and backend != PYNVVIDEOCODEC_VIDEO_BACKEND:
+        raise ValueError("Local video snapshots require the PyNvVideoCodec backend")
     if frame_recovery and backend != "opencv":
         error = (
             ValueError if backend == PYNVVIDEOCODEC_VIDEO_BACKEND else AssertionError

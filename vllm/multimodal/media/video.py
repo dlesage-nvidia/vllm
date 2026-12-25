@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+import stat
+from contextlib import ExitStack
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -26,6 +29,7 @@ from ..video_decoders import (
     charging_sampled_frames,
     incompatible_backend_options,
 )
+from ..video_decoders.local_snapshot import LocalVideoSnapshot
 from .base import MediaIO, MediaWithBytes
 from .image import MAGIC_NUMPY_PREFIX, ImageMediaIO
 
@@ -134,6 +138,11 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     def load_bytes(
         self, data: bytes
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        return self._load_source(data)
+
+    def _load_source(
+        self, data: bytes | LocalVideoSnapshot
+    ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
         budget = getattr(self.image_io, "decoded_budget", None)
         # Decoders charge the sampled frames before decoding them, so an
         # oversized sample is rejected before its frames are allocated.
@@ -153,7 +162,9 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
             # Charge what the decoder did not charge up front, e.g. a custom
             # loader or frames a loader duplicated after decoding.
             frames_charge(max(0, decoded_bytes - frames_charge.charged_bytes))
-        return MediaWithBytes(video, data)
+        return MediaWithBytes(
+            video, data.encoded if isinstance(data, LocalVideoSnapshot) else data
+        )
 
     def load_base64(
         self, media_type: str, data: str
@@ -226,6 +237,19 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     def load_file(
         self, filepath: Path
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        if envs.VLLM_PYNVVC_LOCAL_FILE_SNAPSHOT and self.kwargs.get("parallel_decode"):
+            from ..video import NemotronVLVideoBackend, PyNvVideoCodecVideoBackend
+
+            if isinstance(self.video_loader, PyNvVideoCodecVideoBackend) or (
+                isinstance(self.video_loader, NemotronVLVideoBackend)
+                and self.kwargs.get("backend") == "pynvvideocodec"
+            ):
+                with filepath.open("rb") as source, ExitStack() as stack:
+                    if stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                        return self._load_source(
+                            LocalVideoSnapshot(source, stack, 4 << 30)
+                        )
+                    return self.load_bytes(source.read())
         with filepath.open("rb") as f:
             data = f.read()
 

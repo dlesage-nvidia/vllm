@@ -1,0 +1,350 @@
+diff --git a/src/PyNvVideoCodec/decoders/SimpleDecoder.py b/src/PyNvVideoCodec/decoders/SimpleDecoder.py
+index 713370f49ad117164520886c319d6878ad447477..deabb2f8e93f6a86b0ca7b523c37586316541f68 100644
+--- a/src/PyNvVideoCodec/decoders/SimpleDecoder.py
++++ b/src/PyNvVideoCodec/decoders/SimpleDecoder.py
+@@ -68,6 +68,7 @@ class SimpleDecoder:
+                  *, check_hevc_trail_n = False):
+ 
+         self.need_scanned_stream_metadata = need_scanned_stream_metadata
++        self._default_request_scan = need_scanned_stream_metadata
+ 
+         # Normalize input: Path -> str, bytearray/memoryview -> bytes
+         if isinstance(enc_file_path, Path):
+@@ -214,11 +215,7 @@ class SimpleDecoder:
+         ScannedStreamMetadata : ScannedStreamMetadata structure with
+         metadata info
+         """
+-        if self.need_scanned_stream_metadata == 0:
+-            raise Exception("Invalid call to funtion. Decoder was created with \
+-            need_scanned_stream_metadata = 0.")
+-        stream_meta = self.simple_decoder.get_scanned_stream_metadata()
+-        return stream_meta
++        return self.simple_decoder.get_scanned_stream_metadata()
+ 
+     def seek_to_index(self, index):
+         """
+@@ -242,7 +239,14 @@ class SimpleDecoder:
+          if not (0 <= index < total_frames):
+             raise IndexError(f"Index {index} is out of range [0, {total_frames-1}]")
+ 
+-    def reconfigure_decoder(self, new_source, *, check_hevc_trail_n=False):
++    def has_guarded_header_index(self):
++        return self.simple_decoder.has_guarded_header_index()
++
++    @property
++    def _get_verified_index_batch(self):
++        return self.simple_decoder._get_verified_index_batch
++
++    def reconfigure_decoder(self, new_source, *, check_hevc_trail_n=False, need_scanned_stream_metadata=None):
+         """
+         Reconfigures the current decoder to use the new source. Internally it
+         holds a cache of decoders. The best available is choosen else a new decoder is
+@@ -253,13 +257,18 @@ class SimpleDecoder:
+         if isinstance(new_source, Path):
+             new_source = str(new_source)
+ 
++        if need_scanned_stream_metadata is not None and not isinstance(new_source, str):
++            raise ValueError("per-source scan override requires a path")
++
+         if hasattr(new_source, 'read') and hasattr(new_source, 'seek'):
+             if hasattr(new_source, 'seekable') and not new_source.seekable():
+                 raise ValueError(
+                     "SimpleDecoder requires a seekable stream. "
+                     "The provided stream reports seekable() == False."
+                 )
+-            return self.simple_decoder.reconfigure_decoder(new_source)
++            result = self.simple_decoder.reconfigure_decoder(new_source)
++            self.need_scanned_stream_metadata = self._default_request_scan
++            return result
+ 
+         if isinstance(new_source, (bytes, bytearray, memoryview)):
+             source_bytes = bytes(new_source)
+@@ -268,10 +277,15 @@ class SimpleDecoder:
+                     f"SimpleDecoder: in-memory buffer is {len(source_bytes) / (1024*1024):.1f} MiB. "
+                     "Large buffers consume additional memory since the data is copied into native storage."
+                 )
+-            return self.simple_decoder.reconfigure_decoder(source_bytes)
++            result = self.simple_decoder.reconfigure_decoder(source_bytes)
++            self.need_scanned_stream_metadata = self._default_request_scan
++            return result
+ 
+         if isinstance(new_source, str):
+-            return self.simple_decoder.reconfigure_decoder(new_source, check_hevc_trail_n)
++            result = self.simple_decoder.reconfigure_decoder(new_source, check_hevc_trail_n, need_scanned_stream_metadata)
++            self.need_scanned_stream_metadata = (self._default_request_scan if need_scanned_stream_metadata is None
++                                                 else need_scanned_stream_metadata)
++            return result
+ 
+         raise TypeError(
+             f"new_source must be str, bytes, bytearray, memoryview, Path, "
+diff --git a/src/PyNvVideoCodec/inc/DecoderCommon.hpp b/src/PyNvVideoCodec/inc/DecoderCommon.hpp
+index 2c76448e29c120947003bc5c6aceb8180a8b91a9..beae0d13baed79b12dfd4fa6ca99492478bc2699 100644
+--- a/src/PyNvVideoCodec/inc/DecoderCommon.hpp
++++ b/src/PyNvVideoCodec/inc/DecoderCommon.hpp
+@@ -105,7 +105,7 @@ private:
+     void CopyFromScannedStreamMetadata();
+     bool IsScanRequired(FFmpegDemuxer* demuxer, const StreamMetadata& streamMetadata);
+     bool IsScanRequired(const StreamMetadata& streamMetadata);
+-    PendingSourceState PreparePathSource(const std::string& encSource, bool checkHevcTrailN);
++    PendingSourceState PreparePathSource(const std::string& encSource, bool checkHevcTrailN, std::optional<bool> requestScan);
+     PendingSourceState PrepareBufferSource(std::shared_ptr<std::vector<uint8_t>> bytes);
+     PendingSourceState PrepareStreamSource(pybind11::object stream);
+     DecoderSelection PrepareDecoderSelection(FFmpegDemuxer* demuxer);
+@@ -174,7 +174,7 @@ public:
+     FFmpegDemuxer* GetDemuxer() { return mDemuxer.get(); }
+     void UnlockLockedFrames(uint32_t size) { mDecoder->UnlockLockedFrames(size); }
+     void HandleDecoderInstanceRemoval(const std::optional<NvDecoder*>& decoder);
+-    void ReconfigureDecoder(std::string newSource, bool checkHevcTrailN = false);
++    void ReconfigureDecoder(std::string newSource, bool checkHevcTrailN = false, std::optional<bool> requestScan = {});
+     void ReconfigureDecoder(std::shared_ptr<std::vector<uint8_t>> bytes);
+     void ReconfigureDecoder(pybind11::object stream);
+     void ReconfigureDecoder();
+diff --git a/src/PyNvVideoCodec/inc/SimpleDecoder.hpp b/src/PyNvVideoCodec/inc/SimpleDecoder.hpp
+index 61521f36b0771baea72c747e3858cebc196c82c5..c1f92a6ed953f3945ae6b451f6beee1deea1ae74 100644
+--- a/src/PyNvVideoCodec/inc/SimpleDecoder.hpp
++++ b/src/PyNvVideoCodec/inc/SimpleDecoder.hpp
+@@ -25,6 +25,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <memory>
+ #include <vector>
+ 
+@@ -36,6 +37,8 @@ class SimpleDecoder {
+ private:
+     std::unique_ptr<DecoderCommon> mDecoderCommon;
+     std::string mEncSource;
++    std::optional<bool> mPathScanOverride;
++    bool mCheckHevcTrailN = false;
+     bool mIsBufferSource = false;
+     bool mIsStreamSource = false;
+     std::shared_ptr<std::vector<uint8_t>> mBufferSource;
+@@ -85,12 +88,13 @@ public:
+ 
+     std::vector<DecodedFrame> GetBatchFrames(size_t batchSize);
+     DecodedFrame operator[](uint32_t index);
+-    std::vector<DecodedFrame> GetBatchFramesByIndex(std::vector<uint32_t> indices, bool allowHevcTrailNSkip = false);
++    std::vector<DecodedFrame> GetBatchFramesByIndex(std::vector<uint32_t> indices, bool allowHevcTrailNSkip = false,
++            std::optional<std::array<uint32_t, 3>> expectedHeader = {});
+     StreamMetadata GetStreamMetadata();
+     ScannedStreamMetadata GetScannedStreamMetadata();
+     void SeekToIndex(uint32_t index);
+     uint32_t GetIndexFromTimeInSeconds(float timeInSeconds);
+-    void ReconfigureDecoder(std::string newSource, bool checkHevcTrailN = false);
++    void ReconfigureDecoder(std::string newSource, bool checkHevcTrailN = false, std::optional<bool> requestScan = {});
+     void ReconfigureDecoder(std::shared_ptr<std::vector<uint8_t>> bytes);
+     void ReconfigureDecoder(pybind11::object stream);
+     DecoderCommon* GetDecoderCommonInstance();
+diff --git a/src/PyNvVideoCodec/src/DecoderCommon.cpp b/src/PyNvVideoCodec/src/DecoderCommon.cpp
+index 0f4a36185bdf46837af2136d9ae55a1b71deedfb..f6454659f795188928f2e76f7126fc31fb90cf27 100644
+--- a/src/PyNvVideoCodec/src/DecoderCommon.cpp
++++ b/src/PyNvVideoCodec/src/DecoderCommon.cpp
+@@ -126,7 +126,7 @@ DecoderCommon::DecoderCommon(const std::string& encSource,
+     mDemuxer.reset(new FFmpegDemuxer(encSource.c_str(), 1000));
+     mStreamMetadata = mDemuxer->GetStreamMetadata();
+     mScanRequired = IsScanRequired(mDemuxer.get(), mStreamMetadata);
+-    if (mScanRequired)
++    if (mScanRequired || checkHevcTrailN)
+     {
+         mNeedScannedStreamMetadata = true;
+     }
+@@ -134,9 +134,15 @@ DecoderCommon::DecoderCommon(const std::string& encSource,
+     if (mNeedScannedStreamMetadata)
+     {
+         mStreamMetaThread = NvThread(std::thread([this, encSource, checkHevcTrailN]() {
+-            auto threadDemuxer = std::make_unique<FFmpegDemuxer>(encSource.c_str(), 1000, checkHevcTrailN);
+-            threadDemuxer->GetScannedStreamMetadata(mScannedStreamMetadataPromise);
+-            // threadDemuxer will be automatically deleted when it goes out of scope
++            try
++            {
++                auto threadDemuxer = std::make_unique<FFmpegDemuxer>(encSource.c_str(), 1000, checkHevcTrailN);
++                threadDemuxer->GetScannedStreamMetadata(mScannedStreamMetadataPromise);
++            }
++            catch (...)
++            {
++                mScannedStreamMetadataPromise.set_exception(std::current_exception());
++            }
+         }));
+         mScannedStreamMetadataFuture = mScannedStreamMetadataPromise.get_future();
+     }
+@@ -438,7 +444,7 @@ void DecoderCommon::WaitForStreamMetadata()
+     mDemuxer->UpdateScannedStreamMetadata(mScannedStreamMetadata);
+ }
+ 
+-DecoderCommon::PendingSourceState DecoderCommon::PreparePathSource(const std::string& encSource, bool checkHevcTrailN)
++DecoderCommon::PendingSourceState DecoderCommon::PreparePathSource(const std::string& encSource, bool checkHevcTrailN, std::optional<bool> requestScan)
+ {
+     PendingSourceState state;
+     state.sourceType = SourceType::PATH;
+@@ -450,7 +456,7 @@ DecoderCommon::PendingSourceState DecoderCommon::PreparePathSource(const std::st
+     }
+     state.streamMetadata = state.demuxer->GetStreamMetadata();
+     state.scanRequired = IsScanRequired(state.demuxer.get(), state.streamMetadata);
+-    state.needScannedStreamMetadata = mRequestedScannedStreamMetadata || state.scanRequired;
++    state.needScannedStreamMetadata = requestScan.value_or(mRequestedScannedStreamMetadata) || state.scanRequired || checkHevcTrailN;
+ 
+     if (state.needScannedStreamMetadata)
+     {
+@@ -665,7 +671,7 @@ void DecoderCommon::CommitReconfigure(PendingSourceState sourceState, DecoderSel
+     WarnIfMpeg4UnreliableFrameCount();
+ }
+ 
+-void DecoderCommon::ReconfigureDecoder(std::string encSource, bool checkHevcTrailN)
++void DecoderCommon::ReconfigureDecoder(std::string encSource, bool checkHevcTrailN, std::optional<bool> requestScan)
+ {
+     NVTX_SCOPED_RANGE("DecoderCommon::ReconfigureDecoder(path)")
+     {
+@@ -674,7 +680,7 @@ void DecoderCommon::ReconfigureDecoder(std::string encSource, bool checkHevcTrai
+     }
+     auto sourceState = [&]() {
+         NVTX_SCOPED_RANGE("DecoderCommon::ReconfigureDecoder::PreparePathSource")
+-        return PreparePathSource(encSource, checkHevcTrailN);
++        return PreparePathSource(encSource, checkHevcTrailN, requestScan);
+     }();
+     auto decoderSelection = [&]() {
+         NVTX_SCOPED_RANGE("DecoderCommon::ReconfigureDecoder::PrepareDecoderSelection")
+diff --git a/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp b/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp
+index 4e5d8a0a1f44a01c7dd0a267a37e463fb502d2f6..3a07805ad313595d3471e3d1c11f4a71387e4ba3 100644
+--- a/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp
++++ b/src/PyNvVideoCodec/src/PyNvSimpleDecoder.cpp
+@@ -298,10 +298,19 @@ void Init_PyNvSimpleDecoder(py::module& m)
+     py::class_<SimpleDecoder, shared_ptr<SimpleDecoder>>(m, "SimpleDecoder", py::module_local())
+         .def(py::init<>())
+         .def("get_batch_frames", &SimpleDecoder::GetBatchFrames)
+-        .def("get_batch_frames_by_index", &SimpleDecoder::GetBatchFramesByIndex,
++        .def("get_batch_frames_by_index", [](SimpleDecoder& decoder, std::vector<uint32_t> indices, bool allowSkip) {
++                return decoder.GetBatchFramesByIndex(std::move(indices), allowSkip);
++            },
+             py::arg("indices"), py::arg("allowHevcTrailNSkip") = false)
++        .def("_get_verified_index_batch", [](SimpleDecoder& decoder, std::vector<uint32_t> indices,
++                                              std::array<uint32_t, 3> expectedHeader) {
++            return decoder.GetBatchFramesByIndex(std::move(indices), true, expectedHeader);
++        })
+         .def("get_stream_metadata", &SimpleDecoder::GetStreamMetadata)
+         .def("get_scanned_stream_metadata", &SimpleDecoder::GetScannedStreamMetadata)
++        .def("has_guarded_header_index", [](SimpleDecoder& decoder) {
++            return decoder.GetDecoderCommonInstance()->GetDemuxer()->HasGuardedHeaderIndex();
++        })
+         .def("seek_to_index", &SimpleDecoder::SeekToIndex)
+         .def("get_index_from_time_in_seconds", &SimpleDecoder::GetIndexFromTimeInSeconds)
+         .def("reconfigure_decoder",
+@@ -311,11 +320,11 @@ void Init_PyNvSimpleDecoder(py::module& m)
+             },
+             py::arg("newSource"))
+         .def("reconfigure_decoder",
+-            [](SimpleDecoder& decoder, const std::string& newSource, bool checkHevcTrailN)
++            [](SimpleDecoder& decoder, const std::string& newSource, bool checkHevcTrailN, std::optional<bool> requestScan)
+             {
+-                decoder.ReconfigureDecoder(newSource, checkHevcTrailN);
++                decoder.ReconfigureDecoder(newSource, checkHevcTrailN, requestScan);
+             },
+-            py::arg("newSource"), py::arg("checkHevcTrailN") = false)
++            py::arg("newSource"), py::arg("checkHevcTrailN") = false, py::arg("requestScan") = py::none())
+         .def("reconfigure_decoder",
+             [](SimpleDecoder& decoder, py::object stream)
+             {
+diff --git a/src/PyNvVideoCodec/src/SimpleDecoder.cpp b/src/PyNvVideoCodec/src/SimpleDecoder.cpp
+index 284235f45c5c55500d92464640bf460fbd821e2d..2b0deb8c92df7a7a412c159f17d14f417ce91df7 100644
+--- a/src/PyNvVideoCodec/src/SimpleDecoder.cpp
++++ b/src/PyNvVideoCodec/src/SimpleDecoder.cpp
+@@ -63,7 +63,7 @@ SimpleDecoder::SimpleDecoder(const std::string& encSource,
+             uint32_t decoderCacheSize,
+             OutputColorType outputColorType,
+             bool bWaitForSessionWarmUp,
+-            bool enableDecodeStats, bool checkHevcTrailN) : mEncSource(encSource)
++            bool enableDecodeStats, bool checkHevcTrailN) : mEncSource(encSource), mCheckHevcTrailN(checkHevcTrailN)
+ {
+     try {
+         mDecoderCommon.reset(new DecoderCommon(encSource, gpuId, cudaContext, cudaStream, useDeviceMemory, maxWidth,
+@@ -213,7 +213,8 @@ DecodedFrame SimpleDecoder::operator[](uint32_t index)
+     return decoded_frames[0];
+ }
+ 
+-std::vector<DecodedFrame> SimpleDecoder::GetBatchFramesByIndex(std::vector<uint32_t> indices, bool allowHevcTrailNSkip)
++std::vector<DecodedFrame> SimpleDecoder::GetBatchFramesByIndex(std::vector<uint32_t> indices, bool allowHevcTrailNSkip,
++        std::optional<std::array<uint32_t, 3>> expectedHeader)
+ {
+     ConditionalGilRelease release;
+     CudaContextGuard ctxGuard(mDecoderCommon->GetCUContext(), mDecoderCommon->GetCudaContextMode());
+@@ -222,7 +223,7 @@ std::vector<DecodedFrame> SimpleDecoder::GetBatchFramesByIndex(std::vector<uint3
+     {
+         return {};
+     }
+-    const auto frameCount = mDecoderCommon->GetStreamMetadata().numFrames;
++    const auto frameCount = expectedHeader ? (*expectedHeader)[0] : mDecoderCommon->GetStreamMetadata().numFrames;
+     for (uint32_t index : indices)
+     {
+         if (index >= frameCount)
+@@ -231,6 +232,14 @@ std::vector<DecodedFrame> SimpleDecoder::GetBatchFramesByIndex(std::vector<uint3
+         }
+     }
+     ResetDecoderIfRequired(indices);
++    if (expectedHeader)
++    {
++        const auto [frames, width, height] = *expectedHeader;
++        if (!mDecoderCommon->GetDemuxer()->HasLocalEditedIndex(frames, width, height))
++        {
++            throw std::invalid_argument("Indexed worker did not establish the planned local MP4 presentation map");
++        }
++    }
+     std::vector<DecodedFrame> decoded_frames = mDecoderCommon->GetPtrToSeekUtils()->GetFramesByIdxList(indices, true, allowHevcTrailNSkip);
+     if (decoded_frames.size() != indices.size())
+     {
+@@ -270,15 +279,17 @@ uint32_t SimpleDecoder::GetIndexFromTimeInSeconds(float timeInSeconds)
+ }
+ 
+ 
+-void SimpleDecoder::ReconfigureDecoder(std::string newSource, bool checkHevcTrailN)
++void SimpleDecoder::ReconfigureDecoder(std::string newSource, bool checkHevcTrailN, std::optional<bool> requestScan)
+ {
+     ConditionalGilRelease release;
+     CudaContextGuard ctxGuard(mDecoderCommon->GetCUContext(), mDecoderCommon->GetCudaContextMode());
+ 
+     mDecoderCommon->GetPtrToSeekUtils()->ClearState(true);
+-    mDecoderCommon->ReconfigureDecoder(newSource, checkHevcTrailN);
++    mDecoderCommon->ReconfigureDecoder(newSource, checkHevcTrailN, requestScan);
+     mDecoderCommon->GetPtrToSeekUtils()->Initialize(mDecoderCommon->GetDemuxer(), mDecoderCommon->GetDecoder());
+     mEncSource = newSource;
++    mPathScanOverride = requestScan;
++    mCheckHevcTrailN = checkHevcTrailN;
+     mBufferSource.reset();
+     mIsBufferSource = false;
+     mIsStreamSource = false;
+@@ -349,7 +360,7 @@ void SimpleDecoder::ResetDecoderIfRequired(std::variant<uint32_t, std::vector<ui
+         }
+         else
+         {
+-            ReconfigureDecoder(mEncSource);
++            ReconfigureDecoder(mEncSource, mCheckHevcTrailN, mPathScanOverride);
+         }
+     }
+     // Backwards access may create a fresh demuxer and a new scan future.
+diff --git a/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h b/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
+index 7172272113ba38ca763fe0cbbd2541afd72c900c..83061e432bcf761bde693147ca066f2a569e8f0b 100644
+--- a/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
++++ b/src/VideoCodecSDKUtils/helper_classes/Utils/FFmpegDemuxer.h
+@@ -2387,6 +2387,23 @@ public:
+     /** Key frame indices parsed from MP4 stss. Uses presentation-order frame indices when MP4 timing is available. */
+     const std::vector<uint32_t>& GetMP4StssKeyFrameIndices() const { return mp4StssKeyFrameIndices; }
+ 
++    bool HasLocalEditedIndex(uint32_t frames, uint32_t width, uint32_t height) const
++    {
++        return bMP4EditedIndexPresentationMap && bMP4CompositionShiftCalibrated &&
++            !bMP4PresentationMapInvalid && frames > 0 && nNumFramesfromStream == frames &&
++            nWidth > 0 && static_cast<uint32_t>(nWidth) == width &&
++            nHeight > 0 && static_cast<uint32_t>(nHeight) == height &&
++            mp4PresentationFramePts.size() == frames && mp4PresentationSeekPts.size() == frames &&
++            mp4PresentationToDecodeSampleIndex.size() == frames && !mp4StssKeyFrameIndices.empty();
++    }
++
++    bool HasGuardedHeaderIndex() const
++    {
++        const auto& scan = scannedStreamMetadata;
++        return scan.hevcTrailNEligible && HasLocalEditedIndex(scan.numFrames, scan.width, scan.height) &&
++            mp4PresentationFramePts == scan.pts && mp4StssKeyFrameIndices == scan.keyFrameIndices;
++    }
++
+     bool TryGetMP4PresentationFramePts(uint32_t frameIndex, int64_t& pts) const
+     {
+         if (bMP4PresentationMapInvalid || (bMP4EditedIndexPresentationMap && !bMP4CompositionShiftCalibrated))
